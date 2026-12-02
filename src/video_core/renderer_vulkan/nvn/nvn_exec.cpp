@@ -8371,6 +8371,22 @@ void Recorder::SubmitSegments(std::span<const VkSemaphore> binary_signals) {
         };
     }
     {
+        if (Debug::Timeline()) {
+            // What the driver is handed, in submission order: the timeline values each segment
+            // waits for and the value it signals. A queue that stops completing shows its last
+            // segment here.
+            std::string detail = fmt::format("q={} segments={} first={}", queue_index, count, first);
+            for (size_t k = 0; k < count; ++k) {
+                const Segment& segment = segments[first + k];
+                detail += fmt::format(" [{} wait={} sig={}", k, segment.wait_values.size(),
+                                      segment.signal_value);
+                for (const u64 value : segment.wait_values) {
+                    detail += fmt::format(" w={}", value);
+                }
+                detail += "]";
+            }
+            Debug::TimelineEvent("vk_submit", flight.seq, detail);
+        }
         const auto submit_begin = std::chrono::steady_clock::now();
         const Common::FrameStats::Scope submit_stall{Common::FrameStats::Cause::QueueSubmit};
         std::scoped_lock lock{impl.submit_mutex};
@@ -8755,6 +8771,27 @@ void Context::Impl::FlushSubmitBatch() {
                 first = last + 1;
             }
             {
+                if (Debug::Timeline()) {
+                    // The batch as handed to the driver: command buffers per submit, and the
+                    // timeline values each waits for and signals. A queue that stops completing
+                    // ends with this line and no matching gpu_done.
+                    std::string detail = fmt::format("submits={} entries={}", submits.size(),
+                                                     entries.size());
+                    for (const VkSubmitInfo& submit : submits) {
+                        detail += fmt::format(" [cmds={}", submit.commandBufferCount);
+                        if (const auto* timeline = static_cast<
+                                const VkTimelineSemaphoreSubmitInfo*>(submit.pNext)) {
+                            for (u32 w = 0; w < timeline->waitSemaphoreValueCount; ++w) {
+                                detail += fmt::format(" w={}", timeline->pWaitSemaphoreValues[w]);
+                            }
+                            for (u32 g = 0; g < timeline->signalSemaphoreValueCount; ++g) {
+                                detail += fmt::format(" s={}", timeline->pSignalSemaphoreValues[g]);
+                            }
+                        }
+                        detail += "]";
+                    }
+                    Debug::TimelineEvent("vk_batch", entries.back().flight_seq, detail);
+                }
                 const Common::FrameStats::Scope submit_stall{
                     Common::FrameStats::Cause::QueueSubmit};
                 std::scoped_lock lock{submit_mutex};

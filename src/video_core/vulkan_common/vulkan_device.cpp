@@ -1781,22 +1781,30 @@ void Device::RemoveUnsuitableExtensions() {
                       (Settings::values.nvn_pipeline_library.GetValue() &&
                        Settings::ResolveNvnHle().hle);
         const auto& gpl_properties = properties.graphics_pipeline_library;
-        const bool intel_win_mesh_gpl_bug =
-            extensions.mesh_shader && mesh_driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+        // Intel's Windows driver miscompiles fast-linked pipelines that carry mesh stages, so GPL
+        // stays off there. An explicit EDEN_NX2_GPL (used for A/B runs) overrides the workaround.
+        const bool intel_mesh_gpl_workaround =
+            gpl_override == nullptr && extensions.mesh_shader &&
+            mesh_driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
         const bool gpl_usable =
-            !intel_win_mesh_gpl_bug && features.graphics_pipeline_library.graphicsPipelineLibrary &&
+            !intel_mesh_gpl_workaround &&
+            features.graphics_pipeline_library.graphicsPipelineLibrary &&
             extensions.pipeline_library &&
             gpl_properties.graphicsPipelineLibraryFastLinking &&
             gpl_properties.graphicsPipelineLibraryIndependentInterpolationDecoration &&
             features.maintenance4.maintenance4;
         if (gpl_allowed) {
+            const char* const gpl_state{
+                intel_mesh_gpl_workaround
+                    ? "not used (Intel mesh workaround; EDEN_NX2_GPL=1 overrides)"
+                    : gpl_usable ? "used" : "not used"};
             LOG_INFO(Render_Vulkan,
                      "VK_EXT_graphics_pipeline_library: fast linking {}, independent "
                      "interpolation {}, {}",
                      gpl_properties.graphicsPipelineLibraryFastLinking == VK_TRUE,
                      gpl_properties.graphicsPipelineLibraryIndependentInterpolationDecoration ==
                          VK_TRUE,
-                     gpl_usable ? "used" : "not used");
+                     gpl_state);
         }
         extensions.graphics_pipeline_library = gpl_allowed && gpl_usable;
         RemoveExtensionFeatureIfUnsuitable(extensions.graphics_pipeline_library,

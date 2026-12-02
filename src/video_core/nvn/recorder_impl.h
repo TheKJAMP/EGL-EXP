@@ -657,11 +657,20 @@ T* Recorder::Impl::Lookup(Slab<T>& slab, ObjectKind kind, u64 va, const char* fu
         return nullptr;
     }
     if (tag.magic != GUEST_TAG_MAGIC || tag.kind != static_cast<u32>(kind)) {
+        // A blank tag says only that this address is untagged. The neighbouring object slots
+        // (NVN structs sit 0x30 bytes apart here) separate a struct the game reused or moved from
+        // one the recorder never saw, and `serial` shows whether this one ever had a tag.
+        GuestTag below{};
+        GuestTag above{};
+        const bool read_below{kind == ObjectKind::Buffer && va >= 0x30 && ReadTag(va - 0x30, below)};
+        const bool read_above{kind == ObjectKind::Buffer && ReadTag(va + 0x30, above)};
         NVN_WARN_LIMITED(stats.tag_mismatch,
                          "[nvn] tag mismatch in {} (NVN call {}): expected kind {} at {:#x}, found "
-                         "magic {:#x} kind {}",
-                         function, CurrentNvnCall(), static_cast<u32>(kind), va, tag.magic,
-                         tag.kind);
+                         "magic {:#x} kind {} serial {:#x}; neighbour -0x30 [{} {:#x}/{}/{:#x}] "
+                         "+0x30 [{} {:#x}/{}/{:#x}]",
+                         function, CurrentNvnCall(), static_cast<u32>(kind), va, tag.magic, tag.kind,
+                         tag.serial, read_below, below.magic, below.kind, below.serial, read_above,
+                         above.magic, above.kind, above.serial);
         return nullptr;
     }
     T* object = slab.Get(tag.serial);
