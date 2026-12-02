@@ -85,8 +85,15 @@ void DrawContext::FillComputeBank(const VC::ComputeDriverLayout& layout, u8* out
     VC::FillComputeDriverBank(layout, inputs, std::span<u8>{out, DRIVER_BANK_SIZE});
 }
 
-void DrawContext::PrefetchBoundCompute(u64 skip_hash) {
-    const StageBindings& bound = stages[STAGE_COMPUTE];
+u64 DrawContext::ProgramHash(u64 program_serial, u32 stage) const {
+    if (program_serial == 0 || stage >= VC::PROGRAM_STAGES) {
+        return 0;
+    }
+    const auto it = resources.program_hashes.find(program_serial);
+    return it == resources.program_hashes.end() ? 0 : it->second[stage];
+}
+
+void DrawContext::PrefetchBoundCompute(u64 skip_hash) {    const StageBindings& bound = stages[STAGE_COMPUTE];
     const auto program_it = impl.programs.find(bound.program_serial);
     const auto hash_it = resources.program_hashes.find(bound.program_serial);
     if (bound.program_serial == 0 || program_it == impl.programs.end() ||

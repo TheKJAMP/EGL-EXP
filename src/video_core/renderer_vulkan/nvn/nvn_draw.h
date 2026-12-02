@@ -353,6 +353,8 @@ public:
     [[nodiscard]] bool PassWroteBuffers() const noexcept {
         return pass_buffer_writes;
     }
+    /// Program hash of a bound stage of `program_serial` (0 when unknown). Diagnostics only.
+    [[nodiscard]] u64 ProgramHash(u64 program_serial, u32 stage) const;
     [[nodiscard]] bool PassOpen() const noexcept {
         return pass_open;
     }
@@ -965,8 +967,7 @@ private:
     std::string dbg_notes; ///< fallbacks of the draw being prepared (tracing only)
 
     Context::Impl& impl;
-    DrawResources& resources;
-    u32 queue;
+    DrawResources& resources;    u32 queue;
     DrawHost* host{};
     const VC::Submission* submission{};
 

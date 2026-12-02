@@ -45,7 +45,7 @@ using nlohmann::json;
 using namespace std::chrono_literals;
 
 /// Lines the log ring keeps for log_tail.
-constexpr size_t RING_LINES = 200000;
+constexpr size_t RING_LINES = 500000;
 /// Bytes one read_memory or read_gpu_memory call returns at most.
 constexpr u64 MAX_READ = 64 * 1024;
 /// Bytes one write_memory call writes at most.

@@ -7170,6 +7170,23 @@ bool Recorder::RecordList(std::span<const u64> list, size_t start, size_t& stop,
         const auto op = static_cast<VC::Op>(header->op);
         const void* payload = header + 1;
         const size_t payload_size = header->size - sizeof(VC::RecordHeader);
+        if (Debug::Timeline()) {
+            // What each submission is made of, in replay order: with the seq, this shows the work
+            // that was handed to the driver and never came back.
+            if (op == VC::Op::BindProgram && payload_size >= sizeof(VC::BindProgramPayload)) {
+                const auto& bound = *static_cast<const VC::BindProgramPayload*>(payload);
+                std::string hashes;
+                for (size_t stage = 0; stage < VC::PROGRAM_STAGES; ++stage) {
+                    const u64 hash = draw.ProgramHash(bound.program_serial, static_cast<u32>(stage));
+                    if (hash != 0) {
+                        hashes += fmt::format("{}{}:{:016x}", hashes.empty() ? "" : " ", stage, hash);
+                    }
+                }
+                Debug::TimelineEvent("prog", flight.seq, hashes);
+            }
+            Debug::TimelineEvent("op", flight.seq,
+                                 fmt::format("{}", static_cast<u32>(header->op)));
+        }
         if (flight.gpu_prof) {
             flight.gpu_prof->MarkOp(Cmd(), header->op, draw.PassOpen());
         }

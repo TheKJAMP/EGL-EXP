@@ -132,8 +132,17 @@ void nvnEventGetValue(Call& c) {
     const u64 event = c.args.NextPointer();
     const auto value = c.rec.EventGetValue(event);
     if (Runtime::TimelineEnabled()) {
-        Runtime::TimelineNote("guest_eventget", 0,
-                              fmt::format("event={:#x} value={}", event, value.value_or(0)));
+        // The game polls this in a tight loop while it waits on an event that never changes; log
+        // only when the value does, so the timeline keeps its history instead of one poll per line.
+        static thread_local u64 last_event = ~u64{0};
+        static thread_local u64 last_value = ~u64{0};
+        const u64 current = value.value_or(0);
+        if (event != last_event || current != last_value) {
+            last_event = event;
+            last_value = current;
+            Runtime::TimelineNote("guest_eventget", 0,
+                                  fmt::format("event={:#x} value={}", event, current));
+        }
     }
     c.ret.SetU32(value ? *value : 0);
 }

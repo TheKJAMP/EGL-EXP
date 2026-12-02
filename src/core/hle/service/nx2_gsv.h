@@ -4454,6 +4454,13 @@ private:
 
     static void DropDecoderMapping(const std::optional<std::pair<u64, u64>>& range) {
         if (range) {
+            // EDEN_NX2_VDEC_KEEP_MAPPING=1: experiment. Leaves the range mapped and backed instead
+            // of dropping it at teardown, to test whether releasing it under in-flight GPU work is
+            // what wedges the queue.
+            static const bool keep{std::getenv("EDEN_NX2_VDEC_KEEP_MAPPING") != nullptr};
+            if (keep) {
+                return;
+            }
             auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
             registry.Unmap(range->first, range->second);
             registry.ReleaseBacking(range->first, range->second);
