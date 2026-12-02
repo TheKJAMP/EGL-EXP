@@ -197,7 +197,6 @@ add_library(
     zbic_compression.h
     zstd_compression.cpp
     zstd_compression.h
-    fs/ryujinx_compat.h fs/ryujinx_compat.cpp
     fs/symlink.h fs/symlink.cpp
     cpu_features.cpp
     cpu_features.h

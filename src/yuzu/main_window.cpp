@@ -14,7 +14,6 @@
 #include <boost/algorithm/string/split.hpp>
 #include "common/driver_shader_cache.h"
 #include "common/fs/path_util.h"
-#include "common/fs/ryujinx_compat.h"
 #include "common/game_presets.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -44,7 +43,6 @@
 #include "loading_screen.h"
 #include "qt_common/util/vk.h"
 #include "recommended_settings_dialog.h"
-#include "ryujinx_dialog.h"
 #include "set_play_time_dialog.h"
 #include "util/util.h"
 #include "yuzu/game/game_list.h"
@@ -147,7 +145,6 @@
 #include "qt_common/qt_string_lookup.h"
 
 #include "qt_common/util/content.h"
-#include "qt_common/util/fs.h"
 #include "qt_common/util/meta.h"
 #include "qt_common/util/mod.h"
 #include "qt_common/util/path.h"
@@ -1976,7 +1973,6 @@ void MainWindow::ConnectWidgetEvents() {
 
     connect(game_list, &GameList::OpenPerGameGeneralRequested, this,
             &MainWindow::OnGameListOpenPerGameProperties);
-    connect(game_list, &GameList::LinkToRyujinxRequested, this, &MainWindow::OnLinkToRyujinx);
     connect(game_list, &GameList::ResetRecommendedSettingsPromptRequested, this,
             [this](u64 program_id) {
                 UISettings::values.skipped_recommended_settings.erase(program_id);
@@ -3495,47 +3491,6 @@ void MainWindow::OnGameListOpenPerGameProperties(const std::string& file) {
     }
 
     OpenPerGameConfiguration(title_id, file);
-}
-
-void MainWindow::OnLinkToRyujinx(const u64& program_id) {
-    namespace fs = std::filesystem;
-
-    // An existing link in config.ini is the default for the dialog below.
-    const fs::path existing_path =
-        UISettings::values.ryujinx_link_paths
-            .value(program_id, QDir(Common::FS::GetLegacyPath(Common::FS::RyujinxDir)))
-            .filesystemAbsolutePath();
-
-    // Also prompts for a portable location when Ryujinx is not installed.
-    const fs::path ryu_dir = QtCommon::FS::GetRyujinxSavePath(existing_path, program_id);
-    if (ryu_dir.empty()) {
-        return;
-    }
-
-    const std::string user_id = GetProfileIDString();
-    if (user_id.empty()) {
-        return;
-    }
-
-    const std::string hex_program = fmt::format("{:016X}", program_id);
-    const fs::path eden_dir = FrontendCommon::DataManager::GetDataDir(
-                                  FrontendCommon::DataManager::DataDir::Saves, user_id) /
-                              hex_program;
-
-    // Returns false when neither directory is linked; otherwise it unlinks them after confirming
-    // with the user.
-    if (!QtCommon::FS::CheckUnlink(eden_dir, ryu_dir)) {
-        RyujinxDialog dialog(eden_dir, ryu_dir, this);
-        if (dialog.exec() == QDialog::Accepted) {
-            UISettings::values.ryujinx_link_paths.insert(
-                program_id,
-                QString::fromStdString(Common::FS::GetRyuPathFromSavePath(ryu_dir).string()));
-        }
-    } else {
-        UISettings::values.ryujinx_link_paths.remove(program_id);
-    }
-
-    config->SaveAllValues();
 }
 
 void MainWindow::OnMenuLoadFile() {
