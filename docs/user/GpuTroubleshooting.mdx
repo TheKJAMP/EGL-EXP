@@ -42,6 +42,8 @@ No vendor-wide workaround is established here. Update the driver, confirm the em
 
 When native task and mesh shaders are enabled on Intel's proprietary Windows driver, Eglantine disables fast-linked Vulkan graphics pipelines and uses one VTX-HLE runtime pipeline compilation worker if asynchronous compilation is enabled. VTX-HLE chooses its runtime pipeline compilation worker count automatically on other configurations. The `EDEN_NX2_NVN_ASYNC_WORKERS` override has been removed.
 
+On devices that support selecting the subgroup size for a graphics stage, VTX-HLE requests 32 lanes when the guest shader uses warp operations. Native mesh shaders discard primitives with out-of-range vertex indices, and VTX-HLE checks indirect mesh draws against the device's workgroup limits.
+
 Update the driver from Intel and check [Driver Bugs](../DriverBugs.mdx) for known Vulkan issues.
 
 </TabItem>

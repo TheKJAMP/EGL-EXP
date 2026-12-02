@@ -1158,8 +1158,8 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
         record.layout.uses_bindless_table = bindless_mask != 0;
         record.layout.bindless_types_mask = bindless_mask;
         record.layout.requires_guest_warp =
-            is_compute && tensor_lowering == VideoCommon::NativeTensorLowering::Compact &&
-            programs[stage].info.UsesWarpOps();
+            programs[stage].info.UsesWarpOps() &&
+            (!is_compute || tensor_lowering == VideoCommon::NativeTensorLowering::Compact);
         for (const VC::DescriptorBinding& binding : layout.bindings) {
             if (static_cast<u32>(binding.stage) != stage) {
                 continue;

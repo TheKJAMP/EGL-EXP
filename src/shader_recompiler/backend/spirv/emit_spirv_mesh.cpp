@@ -324,6 +324,9 @@ void MeshEpilogue(EmitContext& ctx) {
                             : ctx.OpCompositeConstruct(
                                   index_type,
                                   std::span<const Id>(indices.data(), primitive_vertices)));
+            const Id output_bool{ctx.TypePointer(spv::StorageClass::Output, ctx.U1)};
+            ctx.OpStore(ctx.OpAccessChain(output_bool, ctx.mesh_cull_primitive, primitive),
+                        out_of_bounds);
             CopyLines(ctx, primitive, ctx.mesh_primitive_base, primitive_lines,
                       ctx.mesh_primitive_targets);
         });

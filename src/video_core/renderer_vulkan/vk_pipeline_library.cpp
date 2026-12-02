@@ -84,7 +84,7 @@ const T& As(const VkBaseInStructure& base) {
 bool DescribeStages(KeyWriter& key, std::span<const VkPipelineShaderStageCreateInfo> stages) {
     key.Add(static_cast<u32>(stages.size()));
     for (const VkPipelineShaderStageCreateInfo& stage : stages) {
-        if (stage.pNext != nullptr || stage.flags != 0 || stage.pSpecializationInfo != nullptr ||
+        if (stage.flags != 0 || stage.pSpecializationInfo != nullptr ||
             std::strcmp(stage.pName, "main") != 0) {
             return false;
         }
@@ -92,6 +92,17 @@ bool DescribeStages(KeyWriter& key, std::span<const VkPipelineShaderStageCreateI
         // The handle stands for the SPIR-V: the cache keeps the module alive with its key, so the
         // handle cannot be given to another module.
         key.AddHandle(stage.module);
+        u32 subgroup_size = 0;
+        if (stage.pNext != nullptr) {
+            const auto& next = *static_cast<const VkBaseInStructure*>(stage.pNext);
+            if (next.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT ||
+                next.pNext != nullptr) {
+                return false;
+            }
+            subgroup_size = As<VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT>(next)
+                                .requiredSubgroupSize;
+        }
+        key.Add(subgroup_size);
     }
     return true;
 }

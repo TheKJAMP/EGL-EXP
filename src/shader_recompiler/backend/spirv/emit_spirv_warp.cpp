@@ -24,13 +24,6 @@ Id GetThreadId(EmitContext& ctx) {
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.u32_zero_value;
     }
-    if ((ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) &&
-        !ctx.runtime_info.mesh_as_compute && Sirit::ValidId(ctx.local_invocation_id)) {
-        const Id local_id_x{ctx.OpLoad(
-            ctx.U32[1], ctx.OpAccessChain(ctx.input_u32, ctx.local_invocation_id,
-                                         ctx.u32_zero_value))};
-        return ctx.OpBitwiseAnd(ctx.U32[1], local_id_x, ctx.Const(31U));
-    }
     return ctx.OpLoad(ctx.U32[1], ctx.subgroup_local_invocation_id);
 }
 
@@ -146,11 +139,19 @@ Id BroadcastLane(EmitContext& ctx, Id value, u32 lane) {
 } // Anonymous namespace
 
 Id EmitLaneId(EmitContext& ctx) {
+    if ((ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) &&
+        !ctx.runtime_info.mesh_as_compute && StageSupportsSubgroups(ctx) &&
+        Sirit::ValidId(ctx.local_invocation_id)) {
+        const Id local_id_x{ctx.OpLoad(
+            ctx.U32[1],
+            ctx.OpAccessChain(ctx.input_u32, ctx.local_invocation_id, ctx.u32_zero_value))};
+        return GuestLane(ctx, local_id_x);
+    }
     const Id id{GetThreadId(ctx)};
     if (!ctx.profile.warp_size_potentially_larger_than_guest) {
         return id;
     }
-    return ctx.OpBitwiseAnd(ctx.U32[1], id, ctx.Const(31U));
+    return GuestLane(ctx, id);
 }
 
 Id EmitVoteAll(EmitContext& ctx, Id pred) {

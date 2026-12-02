@@ -133,7 +133,8 @@ Profile MakeProfile() {
 // A one-triangle mesh program (or the task program launching it), as the frontend lowers them.
 // With lane_id the mesh program writes its lane as the vertex's first attribute word.
 std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
-                             Profile profile = MakeProfile(), bool lane_id = false) {
+                             Profile profile = MakeProfile(), bool lane_id = false,
+                             bool ballot = false) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::Program program;
@@ -151,8 +152,11 @@ std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
     IR::IREmitter ir{block};
     ir.Prologue();
     if (stage == Stage::Mesh) {
-        const IR::U32 index{lane_id ? ir.LaneId() : ir.IsbeRead(ir.Imm32(0))};
+        const IR::U32 index{ballot    ? ir.SubgroupBallot(ir.Imm1(true))
+                            : lane_id ? ir.LaneId()
+                                      : ir.IsbeRead(ir.Imm32(0))};
         program.info.uses_subgroup_invocation_id = lane_id;
+        program.info.uses_subgroup_vote = ballot;
         ir.IsbeWriteAttribute(ir.Imm32(0), index);
         ir.IsbeWriteMapU8(ir.Imm32(4), ir.Imm32(0));
         ir.IsbeWriteMapU32(ir.Imm32(3), ir.Imm32(1));
@@ -262,6 +266,27 @@ bool HasDecoration(const std::vector<u32>& code, spv::Decoration decoration) {
     });
 }
 } // Anonymous namespace
+
+TEST_CASE("Native mesh ballots use host subgroup lanes and export primitive culling",
+          "[video_core][spirv][mesh_fallback]") {
+    Profile profile{MakeProfile()};
+    profile.supported_subgroup_stages = 1U << static_cast<u32>(Stage::Mesh);
+    profile.support_vote = true;
+    profile.warp_size_potentially_larger_than_guest = true;
+    const std::vector<u32> code{EmitProgram(Stage::Mesh, false, false, profile, false, true)};
+    Dump(code, "native-mesh-ballot");
+    const auto instructions = Instructions(code);
+    const auto lane = std::ranges::find_if(instructions, [](const Instruction& inst) {
+        return inst.op == spv::Op::OpDecorate &&
+               inst.operands[1] == static_cast<u32>(spv::Decoration::BuiltIn) &&
+               inst.operands[2] == static_cast<u32>(spv::BuiltIn::SubgroupLocalInvocationId);
+    });
+    REQUIRE(lane != instructions.end());
+    CHECK(std::ranges::any_of(instructions, [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpLoad && inst.operands[2] == lane->operands[0];
+    }));
+    CHECK(HasBuiltIn(code, spv::BuiltIn::CullPrimitiveEXT));
+}
 
 TEST_CASE("Mesh fallback blocks hold one index per point and two per line",
           "[video_core][spirv][mesh_fallback]") {

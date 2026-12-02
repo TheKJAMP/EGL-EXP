@@ -37,7 +37,7 @@ void main() {
     }
     const uint base = pc.first_word + draw * pc.stride_words;
     const uint x = source[base];
-    uint count = min(x, 65535u);
+    uint count = x;
     if (pc.dimensions == 3u) {
         const uint y = source[base + 1u];
         const uint z = source[base + 2u];
