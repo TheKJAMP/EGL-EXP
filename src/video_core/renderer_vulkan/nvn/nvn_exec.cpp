@@ -7186,6 +7186,14 @@ bool Recorder::RecordList(std::span<const u64> list, size_t start, size_t& stop,
             }
             Debug::TimelineEvent("op", flight.seq,
                                  fmt::format("{}", static_cast<u32>(header->op)));
+            if (op == VC::Op::Dispatch && payload_size >= sizeof(VC::DispatchPayload)) {
+                // Group counts make a pathological dispatch visible: one with an absurd count is
+                // how a queue gets wedged without any driver error.
+                const auto& dispatch = *static_cast<const VC::DispatchPayload*>(payload);
+                Debug::TimelineEvent("disp", flight.seq,
+                                     fmt::format("{}x{}x{} ind={:#x}", dispatch.x, dispatch.y,
+                                                 dispatch.z, dispatch.indirect));
+            }
         }
         if (flight.gpu_prof) {
             flight.gpu_prof->MarkOp(Cmd(), header->op, draw.PassOpen());
@@ -8796,6 +8804,11 @@ void Context::Impl::FlushSubmitBatch() {
                                                      entries.size());
                     for (const VkSubmitInfo& submit : submits) {
                         detail += fmt::format(" [cmds={}", submit.commandBufferCount);
+                        if (submit.signalSemaphoreCount > 0) {
+                            detail += fmt::format(" sem={:#x}",
+                                                  static_cast<u64>(reinterpret_cast<uintptr_t>(
+                                                      submit.pSignalSemaphores[0])));
+                        }
                         if (const auto* timeline = static_cast<
                                 const VkTimelineSemaphoreSubmitInfo*>(submit.pNext)) {
                             for (u32 w = 0; w < timeline->waitSemaphoreValueCount; ++w) {

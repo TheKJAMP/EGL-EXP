@@ -46,6 +46,13 @@
 namespace Vulkan::Nvn {
 namespace {
 
+/// Debug knob bit (debug menu / debug_knobs): NVN completion-thread stall diagnostics. Logs a
+/// submission the completion thread has been waiting on, with the timeline value it wants, the
+/// counter's value and the semaphore, plus a warning when the head flight was never submitted.
+/// Off by default: on healthy machines a multi-second wait is normal (cold shader compiles), so it
+/// would only make noise.
+constexpr u8 KnobNvnStallDiagnostics = 5;
+
 /// The render pass the frames' framebuffers are made for: the window adapting filter's, so the
 /// presentation passes can draw into them (framebuffers are only used with compatible render
 /// passes).
@@ -1381,16 +1388,27 @@ void Context::Impl::CompleteMain() {
         std::shared_ptr<InFlight> flight;
         {
             std::unique_lock lock{state_mutex};
-            complete_cv.wait(lock, [this] {
+            const auto ready = [this] {
                 return (!inflight.empty() && inflight.front()->submitted) ||
                        (stopping && inflight.empty());
-            });
+            };
+            while (!complete_cv.wait_for(lock, std::chrono::seconds(2), ready)) {
+                // The head flight was never submitted, so no amount of GPU time will retire it:
+                // the replay has to submit it (or something is holding it back for good).
+                if (!inflight.empty() && Settings::GetDebugKnobAt(KnobNvnStallDiagnostics)) {
+                    LOG_WARNING(Render_Vulkan,
+                                "[nvn] completion waits for flight {} which is not submitted "
+                                "({} in flight)",
+                                inflight.front()->seq, inflight.size());
+                }
+            }
             if (inflight.empty()) {
                 break;
             }
             flight = inflight.front();
         }
         bool gpu_complete = false;
+        auto last_stall_report = std::chrono::steady_clock::now();
         // After a device loss nothing is waited for: every semaphore reports the loss at once.
         if (flight->semaphore != VK_NULL_HANDLE && !device_lost.load(std::memory_order_acquire)) {
             const VkSemaphore semaphore = flight->semaphore;
@@ -1406,6 +1424,22 @@ void Context::Impl::CompleteMain() {
             for (;;) {
                 const VkResult result = dld.vkWaitSemaphores(logical, &wait_info, 20'000'000);
                 if (result == VK_TIMEOUT) {
+                    // Report the timeline's actual value while waiting: if the counter sits below
+                    // `value`, submissions are still outstanding on the GPU; if it has reached
+                    // `value` the signal was lost and the wait is pointless.
+                    const auto now = std::chrono::steady_clock::now();
+                    if (Settings::GetDebugKnobAt(KnobNvnStallDiagnostics) &&
+                        now - last_stall_report >= std::chrono::seconds(2)) {
+                        last_stall_report = now;
+                        u64 counter = 0;
+                        const VkResult got =
+                            dld.vkGetSemaphoreCounterValue(logical, semaphore, &counter);
+                        LOG_WARNING(Render_Vulkan,
+                                    "[nvn] completion stalled: seq {} waits for timeline value {}, "
+                                    "counter reads {} ({}) on semaphore {:#x}",
+                                    flight->seq, value, counter, static_cast<int>(got),
+                                    static_cast<u64>(reinterpret_cast<uintptr_t>(semaphore)));
+                    }
                     std::scoped_lock lock{state_mutex};
                     if (stopping) {
                         break; // ~Impl waited for the device to go idle already
