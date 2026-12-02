@@ -586,7 +586,10 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
         // Run-time compiles block draws that cannot be skipped by the preload, so they run at
         // normal priority on their own threads (the preload workers are a background queue).
         const s64 hw = static_cast<s64>(std::thread::hardware_concurrency());
-        const size_t threads = static_cast<size_t>(std::clamp<s64>(hw / 3, 2, 4));
+        size_t threads = static_cast<size_t>(std::clamp<s64>(hw / 3, 2, 4));
+        if (const u32 forced = Debug::Get().async_workers; forced != 0) {
+            threads = forced; // EDEN_NX2_NVN_ASYNC_WORKERS: worker-count experiments
+        }
         async_worker_count = threads;
         LOG_INFO(Render_Vulkan, "[nvn] pipeline compile workers: {} (hardware threads {})", threads,
                  hw);

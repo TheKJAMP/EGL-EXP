@@ -135,6 +135,9 @@ struct Config {
     u64 chase_offset{};
     u32 chase_words{};
     bool cache_log{};
+    /// EDEN_NX2_NVN_ASYNC_WORKERS=<n>: threads of the run-time pipeline compile workers (0 = the
+    /// driver's default).
+    u32 async_workers{};
     /// EDEN_NX2_NVN_GPU_PROFILE: 0 off, 1 intervals, 2 intervals and one per draw, 3 (`frame`)
     /// only a pair per command buffer.
     u32 gpu_profile{};
