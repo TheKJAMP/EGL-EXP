@@ -85,3 +85,4 @@ externals/generated
 
 # Instrumented profile collection (the merged eglantine.profdata is committed at the root)
 /pgo-raw/
+/AGENT_NOTES.txt
