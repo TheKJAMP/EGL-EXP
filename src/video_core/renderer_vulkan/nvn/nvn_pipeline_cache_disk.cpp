@@ -152,7 +152,7 @@ void PipelineCache::Impl::WriteVkCache() {
 }
 
 void PipelineCache::Impl::MaybeWriteVkCache() {
-    if (vk_cache_path.empty()) {
+    if (vk_cache_path.empty() || !device.CanReadPipelineCacheDuringBuilds()) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();

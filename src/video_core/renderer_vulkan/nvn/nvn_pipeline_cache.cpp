@@ -586,11 +586,7 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
         // Run-time compiles block draws that cannot be skipped by the preload, so they run at
         // normal priority on their own threads (the preload workers are a background queue).
         const s64 hw = static_cast<s64>(std::thread::hardware_concurrency());
-        size_t threads = static_cast<size_t>(std::clamp<s64>(hw / 3, 2, 4));
-        if (device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
-            device.IsExtMeshShaderSupported()) {
-            threads = 1;
-        }
+        const size_t threads = static_cast<size_t>(std::clamp<s64>(hw / 3, 2, 4));
         async_worker_count = threads;
         LOG_INFO(Render_Vulkan, "[nvn] pipeline compile workers: {} (hardware threads {})", threads,
                  hw);
@@ -657,6 +653,7 @@ PipelineCache::Impl::~Impl() {
         std::scoped_lock lock{gpl_mutex};
         deferred_optimizes.clear();
     }
+    // The final cache read is safe on Intel Windows now that all pipeline workers have joined.
     if (new_since_vk_write.load() != 0 && DiskEnabled() && !vk_cache_path.empty()) {
         writer.Post([this] { WriteVkCache(); });
     }
