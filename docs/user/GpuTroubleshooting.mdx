@@ -40,7 +40,9 @@ No vendor-wide workaround is established here. Update the driver, confirm the em
 </TabItem>
 <TabItem value="intel" label="Intel">
 
-No vendor-wide workaround is established here. Update the driver from Intel and check [Driver Bugs](../DriverBugs.mdx) for known Vulkan issues.
+When native task and mesh shaders are enabled on Intel's proprietary Windows driver, Eglantine disables fast-linked Vulkan graphics pipelines and uses one VTX-HLE runtime pipeline compilation worker if asynchronous compilation is enabled. VTX-HLE chooses its runtime pipeline compilation worker count automatically on other configurations. The `EDEN_NX2_NVN_ASYNC_WORKERS` override has been removed.
+
+Update the driver from Intel and check [Driver Bugs](../DriverBugs.mdx) for known Vulkan issues.
 
 </TabItem>
 <TabItem value="macos" label="macOS">

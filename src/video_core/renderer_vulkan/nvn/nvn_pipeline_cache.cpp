@@ -587,8 +587,9 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
         // normal priority on their own threads (the preload workers are a background queue).
         const s64 hw = static_cast<s64>(std::thread::hardware_concurrency());
         size_t threads = static_cast<size_t>(std::clamp<s64>(hw / 3, 2, 4));
-        if (const u32 forced = Debug::Get().async_workers; forced != 0) {
-            threads = forced; // EDEN_NX2_NVN_ASYNC_WORKERS: worker-count experiments
+        if (device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
+            device.IsExtMeshShaderSupported()) {
+            threads = 1;
         }
         async_worker_count = threads;
         LOG_INFO(Render_Vulkan, "[nvn] pipeline compile workers: {} (hardware threads {})", threads,

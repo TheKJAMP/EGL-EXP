@@ -24,6 +24,13 @@ Id GetThreadId(EmitContext& ctx) {
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.u32_zero_value;
     }
+    if ((ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) &&
+        !ctx.runtime_info.mesh_as_compute && Sirit::ValidId(ctx.local_invocation_id)) {
+        const Id local_id_x{ctx.OpLoad(
+            ctx.U32[1], ctx.OpAccessChain(ctx.input_u32, ctx.local_invocation_id,
+                                         ctx.u32_zero_value))};
+        return ctx.OpBitwiseAnd(ctx.U32[1], local_id_x, ctx.Const(31U));
+    }
     return ctx.OpLoad(ctx.U32[1], ctx.subgroup_local_invocation_id);
 }
 

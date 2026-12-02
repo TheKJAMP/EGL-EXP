@@ -1748,6 +1748,8 @@ void Device::RemoveUnsuitableExtensions() {
     const bool amd_task_on_compute_queue{mesh_driver == VK_DRIVER_ID_MESA_RADV ||
                                          mesh_driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
                                          mesh_driver == VK_DRIVER_ID_AMD_OPEN_SOURCE};
+    const bool intel_mesh_driver{mesh_driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS ||
+                                 mesh_driver == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA};
     const Settings::MeshShaderMode mesh_mode{Settings::values.mesh_shader_mode.GetValue()};
     if (extensions.mesh_shader && mesh_mode == Settings::MeshShaderMode::ComputeFallback) {
         LOG_INFO(Render_Vulkan, "Task/mesh shaders set to the compute fallback: "
@@ -1758,6 +1760,8 @@ void Device::RemoveUnsuitableExtensions() {
         LOG_INFO(Render_Vulkan, "AMD driver: VK_EXT_mesh_shader disabled, task/mesh draws use the "
                                 "compute fallback (set task/mesh shaders to keep it)");
         extensions.mesh_shader = false;
+    } else if (extensions.mesh_shader && intel_mesh_driver) {
+        LOG_INFO(Render_Vulkan, "Intel mesh-capable GPU detected: VK_EXT_mesh_shader enabled");
     }
     RemoveExtensionFeatureIfUnsuitable(extensions.mesh_shader, features.mesh_shader,
                                        VK_EXT_MESH_SHADER_EXTENSION_NAME);
@@ -1777,8 +1781,10 @@ void Device::RemoveUnsuitableExtensions() {
                       (Settings::values.nvn_pipeline_library.GetValue() &&
                        Settings::ResolveNvnHle().hle);
         const auto& gpl_properties = properties.graphics_pipeline_library;
+        const bool intel_win_mesh_gpl_bug =
+            extensions.mesh_shader && mesh_driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
         const bool gpl_usable =
-            features.graphics_pipeline_library.graphicsPipelineLibrary &&
+            !intel_win_mesh_gpl_bug && features.graphics_pipeline_library.graphicsPipelineLibrary &&
             extensions.pipeline_library &&
             gpl_properties.graphicsPipelineLibraryFastLinking &&
             gpl_properties.graphicsPipelineLibraryIndependentInterpolationDecoration &&

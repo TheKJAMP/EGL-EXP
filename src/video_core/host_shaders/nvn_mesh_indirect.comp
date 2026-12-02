@@ -37,7 +37,7 @@ void main() {
     }
     const uint base = pc.first_word + draw * pc.stride_words;
     const uint x = source[base];
-    uint count = x;
+    uint count = min(x, 65535u);
     if (pc.dimensions == 3u) {
         const uint y = source[base + 1u];
         const uint z = source[base + 2u];
@@ -49,7 +49,8 @@ void main() {
     } else {
         parameters[draw] = uvec4(source[base + 1u], x, 1u, 1u);
     }
-    destination[draw * 3u] = count <= pc.max_groups ? count : 0u;
-    destination[draw * 3u + 1u] = 1u;
-    destination[draw * 3u + 2u] = 1u;
+    const uint active_count = count <= pc.max_groups ? count : 0u;
+    destination[draw * 3u] = active_count;
+    destination[draw * 3u + 1u] = active_count > 0u ? 1u : 0u;
+    destination[draw * 3u + 2u] = active_count > 0u ? 1u : 0u;
 }

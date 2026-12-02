@@ -148,7 +148,8 @@ void TaskEpilogue(EmitContext& ctx) {
         return;
     }
     Barrier(ctx);
-    const Id count{ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, ctx.Const(1U)))};
+    const Id raw_count{ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, ctx.Const(1U)))};
+    const Id count{ctx.OpUMin(ctx.U32[1], raw_count, ctx.Const(65535U))};
     const Id one{ctx.Const(1U)};
     // Marker for OpEmitMeshTasksEXT count, 1, 1, payload (PatchMeshInstructions).
     ctx.OpStore(count, one);
@@ -304,9 +305,16 @@ void MeshEpilogue(EmitContext& ctx) {
                 ctx.U32[1], ctx.OpIMul(ctx.U32[1], primitive, ctx.Const(primitive_vertices)),
                 ctx.Const(4U))};
             std::array<Id, 3> indices;
+            Id out_of_bounds{ctx.false_value};
             for (u32 element = 0; element < primitive_vertices; ++element) {
                 const Id address{ctx.OpIAdd(ctx.U32[1], byte, ctx.Const(element))};
                 indices[element] = ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, address));
+                const Id oob{ctx.OpUGreaterThanEqual(ctx.U1, indices[element], max_vertices)};
+                out_of_bounds = ctx.OpLogicalOr(ctx.U1, out_of_bounds, oob);
+            }
+            for (u32 element = 0; element < primitive_vertices; ++element) {
+                indices[element] =
+                    ctx.OpSelect(ctx.U32[1], out_of_bounds, ctx.u32_zero_value, indices[element]);
             }
             const Id index_type{ctx.U32[primitive_vertices]};
             const Id output_indices{ctx.TypePointer(spv::StorageClass::Output, index_type)};
@@ -450,12 +458,9 @@ void EmitMeshPrologue(EmitContext& ctx) {
             }
         }
         if (ctx.stage == Stage::Mesh) {
-            // Workgroup memory keeps whatever the previous workgroup left. A primitive that uses
-            // a vertex the program never wrote would draw a stray triangle, so every vertex
-            // position starts as NaN, which the rasterizer drops.
+            // Zero vertex positions in workgroup memory before the mesh program runs.
             const auto& lines{ctx.mesh_info.vertex_lines};
             const u32 num_lines{static_cast<u32>(lines.size())};
-            const Id nan{ctx.Const(0x7fc00000U)};
             const u32 max_vertices{ctx.mesh_info.max_vertices};
             for (u32 line = 0; line < num_lines; ++line) {
                 const auto attribute{static_cast<IR::Attribute>(lines[line])};
@@ -463,7 +468,7 @@ void EmitMeshPrologue(EmitContext& ctx) {
                     continue;
                 }
                 for (u32 first = 0; first < max_vertices; first += step) {
-                    // Past the last vertex the index is clamped to it, which is a NaN store too.
+                    // Extra invocations also zero the last vertex.
                     const Id vertex{ctx.OpUMin(ctx.U32[1],
                                                ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first)),
                                                ctx.Const(max_vertices - 1))};
@@ -473,7 +478,7 @@ void EmitMeshPrologue(EmitContext& ctx) {
                         ctx.U32[1],
                         ctx.OpIMul(ctx.U32[1], group, ctx.Const(num_lines * 32)),
                         ctx.OpIAdd(ctx.U32[1], slot, ctx.Const(line * 32)))};
-                    ctx.OpStore(SharedWord(ctx, ctx.mesh_attributes, index), nan);
+                    ctx.OpStore(SharedWord(ctx, ctx.mesh_attributes, index), ctx.u32_zero_value);
                 }
             }
         }

@@ -41,6 +41,7 @@ void DrawContext::DrawMeshTasks(const VC::DrawMeshTasksPayload& p) {
         ++mesh_draw_gen;
     }
     if (p.x == 0 || p.y == 0 || p.z == 0) {
+        ++counters.draws_skipped;
         return; // no workgroups: the GPU launches nothing
     }
     const u64 groups_xy = u64{p.x} * p.y;

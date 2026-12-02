@@ -448,6 +448,8 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::AssembleGraphics(
         boost::container::small_vector<vk::ShaderModule, GRAPHICS_STAGE_COUNT> modules;
         boost::container::small_vector<VkPipelineShaderStageCreateInfo, GRAPHICS_STAGE_COUNT>
             stage_infos;
+        std::array<VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT, GRAPHICS_STAGE_COUNT>
+            subgroup_size_cis;
         bool has_tessellation = false;
         for (const StageArtifact* stage : ordered) {
             if (stage == nullptr) {
@@ -471,11 +473,25 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::AssembleGraphics(
                 }));
                 module = *modules.back();
             }
+            const VkShaderStageFlagBits vk_stage = VkStageOf(record.stage);
+            const bool guest_warp =
+                record.layout.requires_guest_warp && device.IsGuestWarpSizeSupported(vk_stage);
+            const void* stage_pnext = nullptr;
+            if (guest_warp) {
+                auto& subgroup_size_ci = subgroup_size_cis[stage_infos.size()];
+                subgroup_size_ci = {
+                    .sType =
+                        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
+                    .pNext = nullptr,
+                    .requiredSubgroupSize = GuestWarpSize,
+                };
+                stage_pnext = &subgroup_size_ci;
+            }
             stage_infos.push_back({
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .pNext = nullptr,
+                .pNext = stage_pnext,
                 .flags = 0,
-                .stage = VkStageOf(record.stage),
+                .stage = vk_stage,
                 .module = module,
                 .pName = "main",
                 .pSpecializationInfo = nullptr,

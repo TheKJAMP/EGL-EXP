@@ -72,7 +72,6 @@ Config Read() {
     config.face = static_cast<u32>(EnvNumber("EDEN_NX2_NVN_FACE", 0));
     config.equal_lequal = EnvFlag("EDEN_NX2_NVN_RELAX_DEPTH_EQUAL");
     config.cache_log = EnvFlag("EDEN_NX2_NVN_CACHE_LOG");
-    config.async_workers = static_cast<u32>(EnvNumber("EDEN_NX2_NVN_ASYNC_WORKERS", 0));
     config.upload_log = EnvFlag("EDEN_NX2_NVN_UPLOADLOG");
     config.storage_census = EnvFlag("EDEN_NX2_NVN_STORAGE_CENSUS");
     config.astc_verify = EnvFlag("EDEN_NX2_NVN_ASTC_VERIFY");
