@@ -201,6 +201,18 @@ val debugKnobs = UShortSetting.DEBUG_KNOBS.getInt()
 
 Developers must inform which knobs are tied to each functionality to be tested.
 
+#### Allocated bits
+
+Keep this table current: a bit that is reused by two features is a mystery bug, and a tester told
+the wrong bit wastes a run. Add a row when you take a bit.
+
+| Bit | Value | Feature | Where |
+|-----|-------|---------|-------|
+| 1 | 2 | NX2 GSV frame pacing | `src/core/hle/service/nx2_gsv.h` |
+| 2 | 4 | ARM NCE tracing | `src/core/arm/nce/arm_nce.cpp` |
+| 5 | 32 | NVN replay stall diagnostics: the completion thread's stall line, the stalled submission's segment span, op histogram, first dispatch and storage range, and the queued flights | `src/video_core/renderer_vulkan/nvn/nvn_context.cpp`, `nvn_exec.cpp` |
+| 13 | 8192 | Terrain resource trace (emulated GPU only; inert on VTX-HLE) | `src/video_core/nx2_resource_trace.cpp`, `src/video_core/nx2_knobs.h` |
+
 The debug knobs value can be set through:
 
 1. **Desktop UI**: The setting is available in the debug configuration.
