@@ -320,6 +320,10 @@ enum class StorageOrigin : u8 {
 /// full hash of the bytes is compared every FULL_VERIFY_PRESENTS and when the game flushed the
 /// pool.
 inline constexpr u64 FULL_VERIFY_PRESENTS = 90;
+
+/// Debug knob bit 5: NVN stall diagnostics (completion-thread stall report and the per-submission
+/// segment line). Off by default: a multi-second wait is normal during cold shader compiles.
+inline constexpr u8 KnobNvnStallDiagnostics = 5;
 /// Bytes of scheduled full compares (not the every-check ones, see DetectGuestChange) one present
 /// may start; the rest wait for a later check.
 inline constexpr u64 FULL_HASH_BYTES_PER_PRESENT = u64{4} << 20;
@@ -593,6 +597,26 @@ struct InFlight {
     std::unique_ptr<CounterFlight> counters;
     /// GPU timestamps of this submission (EDEN_NX2_NVN_GPU_PROFILE); null when the profiler is off.
     std::unique_ptr<GpuProf::Flight> gpu_prof;
+    /// Stall diagnostics: op codes recorded into the FIRST segment (the part submitted before the
+    /// submission's first event wait, where a stall can leave the rest unsubmitted), and how many
+    /// segments the submission had. Copied at Finish: 256 bytes, no formatting, so recording speed
+    /// is unchanged.
+    std::array<u16, 128> first_segment_ops{};
+    u64 first_segment_value{0};
+    u32 segment_count{0};
+    /// The first dispatch recorded into the first segment: program hash and group counts. A stall
+    /// report reads this to name the work the GPU is sitting inside.
+    u64 first_dispatch_hash{0};
+    u32 first_dispatch_groups[3]{0, 0, 0};
+    u64 first_dispatch_indirect{0};
+    /// Semaphore values the first segment waits for: a blocked queue is a wait nobody satisfies,
+    /// and the value it names is usually on the other queue's timeline.
+    u32 first_wait_count{0};
+    u64 first_wait_values[4]{};
+    /// First storage-buffer range bound in the first segment, plus how many of them had size 0.
+    u64 first_storage_address{0};
+    u64 first_storage_size{0};
+    u32 first_storage_zero_sized{0};
     /// GPU time of this submission's BC stand-in uploads; null until one is recorded.
     std::unique_ptr<BcUploadTimes> bc_times;
 
@@ -1787,6 +1811,9 @@ struct Context::Impl {
             VkSemaphore queue_timeline{VK_NULL_HANDLE};
             u64 queue_signal_value{0};
             bool has_gpu_work{false};
+            /// Stall diagnostics: the recorded segment's op histogram and value, if known.
+            const std::array<u16, 128>* op_counts{nullptr};
+            u64 segment_value{0};
         };
         struct Mark {
             InFlight* flight{};

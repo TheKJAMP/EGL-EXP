@@ -49,6 +49,23 @@ are normal during cold shader compiles.
 handle and values, so a stalled wait can be matched to the submission that carries its value. Each
 queue keeps its own timeline, so matching by value alone picks the wrong queue.
 
+When the stalled submission was split at an event wait it owns several timeline values, and the GPU
+can stop on any of them. Knob 5 also logs the first segment's op codes, the first dispatch that
+actually runs (`program`, group counts, indirect address) and the first storage range bound, so a
+stall names the work instead of the whole frame:
+
+```text
+[nvn] stalled submission seq 16247 has 5 segments, first value 1632 ops 0x1 11x11 38x2 43x7 ...
+[nvn] stalled submission seq 16247 first dispatch: program 22801f213abef30c groups 144x1x1 ...
+[nvn] stalled submission seq 16247 first storage range 0x3276dc2000+0x230040 zero_sized=0
+[nvn] inflight seq 16177 submitted=true value=1630 segments=5 first_dispatch=... waits=0
+```
+
+The `inflight` lines list the submissions still queued behind the stalled one: a flight that waits on
+a value from another queue, or one whose segment contains no real work, points at bookkeeping rather
+than at a shader. `ops` codes follow `record.h` (`51`/`52` draw, `53` dispatch, `54` barrier, `44`
+storage bind, `11` wait, `55`/`56` pool setters).
+
 ## Limits
 
 - Vulkan only for `capture_frame`, `reject_shaders` and `read_gpu_memory`: the drain point is in

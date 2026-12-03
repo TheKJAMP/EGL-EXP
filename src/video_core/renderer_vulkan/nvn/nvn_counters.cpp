@@ -330,6 +330,10 @@ void CounterEngine::RecordConditions(vk::CommandBuffer cmd,
 }
 
 void CounterEngine::BeginConditional(vk::CommandBuffer cmd, u32 slot_offset) const {
+    // The predicate is written by the counter pass: order that write before the condition reads it.
+    // Without this the GPU reads the predicate buffer with no dependency on its writer.
+    Barrier(cmd, ALL_STAGES, VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, ALL_ACCESS,
+            VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT);
     const VkConditionalRenderingBeginInfoEXT info{
         .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
         .pNext = nullptr,

@@ -769,6 +769,9 @@ private:
         vk::CommandBuffer cmd;
         bool ended{};
         bool has_gpu_work{false};
+        /// Op codes recorded into this segment, indexed by code (stall diagnostics: which kinds of
+        /// work the GPU has in the segment it stopped inside).
+        std::array<u16, 128> op_counts{};
         std::vector<VkSemaphore> wait_semaphores;
         std::vector<u64> wait_values;
         u64 signal_value{};
@@ -1112,6 +1115,9 @@ private:
     std::vector<MirrorUploadSpan> condition_upload_scratch;
     bool host_barrier_needed{false};
     bool segment_signaled{false};
+    /// Stall diagnostics: compute program hash of the last BindProgram, so a stall report can name
+    /// the dispatch in the segment the GPU stopped inside.
+    u64 bound_compute_hash{0};
 
     enum class RenderState { Enabled, Disabled, Conditional };
     RenderState render_state{RenderState::Enabled};
@@ -1186,6 +1192,16 @@ void Recorder::BeginSegment(bool keep_shadows) {
     for (const auto& [semaphore, value] : pending_waits) {
         segment.wait_semaphores.push_back(semaphore);
         segment.wait_values.push_back(value);
+    }
+    if (segments.empty()) {
+        // Stall diagnostics: what the submission's first segment waits for.
+        flight.first_wait_count = 0;
+        for (const auto& [semaphore, value] : pending_waits) {
+            static_cast<void>(semaphore);
+            if (flight.first_wait_count < 4) {
+                flight.first_wait_values[flight.first_wait_count++] = value;
+            }
+        }
     }
     pending_waits.clear();
     segment.signal_value = queue.next_value++;
@@ -7194,6 +7210,68 @@ bool Recorder::RecordList(std::span<const u64> list, size_t start, size_t& stop,
                                      fmt::format("{}x{}x{} ind={:#x}", dispatch.x, dispatch.y,
                                                  dispatch.z, dispatch.indirect));
             }
+            if (op == VC::Op::Draw && payload_size >= sizeof(VC::DrawPayload)) {
+                // A draw the 3D engine never finishes shows up here: an absurd count, instance
+                // count or first vertex is how one wedges with no driver error.
+                const auto& drawn = *static_cast<const VC::DrawPayload*>(payload);
+                Debug::TimelineEvent("draw", flight.seq,
+                                     fmt::format("mode={} first={} count={} inst={} base={} "
+                                                 "max={} ind={:#x} cnt={:#x}",
+                                                 drawn.mode, drawn.first, drawn.count,
+                                                 drawn.instance_count, drawn.base_instance,
+                                                 drawn.max_draws, drawn.indirect,
+                                                 drawn.count_address));
+            }
+            if (op == VC::Op::DrawIndexed && payload_size >= sizeof(VC::DrawIndexedPayload)) {
+                const auto& drawn = *static_cast<const VC::DrawIndexedPayload*>(payload);
+                Debug::TimelineEvent("draw", flight.seq,
+                                     fmt::format("mode={} count={} basev={} inst={} base={} "
+                                                 "max={} ind={:#x} cnt={:#x}",
+                                                 drawn.mode, drawn.count, drawn.base_vertex,
+                                                 drawn.instance_count, drawn.base_instance,
+                                                 drawn.max_draws, drawn.indirect,
+                                                 drawn.count_address));
+            }
+        }
+        // Stall diagnostics: count what goes into the open segment on every replay, not only when
+        // timeline logging is on (the histogram is what a stall report reads).
+        if (static_cast<u32>(header->op) < segments.back().op_counts.size()) {
+            ++segments.back().op_counts[static_cast<u32>(header->op)];
+        }
+        if (op == VC::Op::BindProgram && payload_size >= sizeof(VC::BindProgramPayload)) {
+            const auto& bound = *static_cast<const VC::BindProgramPayload*>(payload);
+            bound_compute_hash = draw.ProgramHash(bound.program_serial, STAGE_COMPUTE);
+        }
+        if (op == VC::Op::BindStorageBuffers && segments.size() == 1 &&
+            payload_size >= sizeof(VC::BindBuffersPayload)) {
+            // Stall diagnostics: a zero-sized or otherwise bogus storage range leaves the shader
+            // dereferencing an address the GPU cannot resolve.
+            const auto& bind = *static_cast<const VC::BindBuffersPayload*>(payload);
+            const auto* ranges = reinterpret_cast<const VC::BufferRange*>(
+                static_cast<const u8*>(payload) + sizeof(VC::BindBuffersPayload));
+            for (u32 i = 0; i < bind.count; ++i) {
+                if (ranges[i].size == 0) {
+                    ++flight.first_storage_zero_sized;
+                }
+                if (i == 0) {
+                    flight.first_storage_address = ranges[i].address;
+                    flight.first_storage_size = ranges[i].size;
+                }
+            }
+        }
+        if (op == VC::Op::Dispatch && payload_size >= sizeof(VC::DispatchPayload) &&
+            segments.size() == 1 && flight.first_dispatch_hash == 0) {
+            // Stall diagnostics: the first segment is the part submitted before the first event
+            // wait, and the only one a stall can leave half-submitted. Keep the first dispatch that
+            // actually runs something.
+            const auto& dispatch = *static_cast<const VC::DispatchPayload*>(payload);
+            if (dispatch.x * dispatch.y * dispatch.z > 0 || dispatch.indirect != 0) {
+                flight.first_dispatch_hash = bound_compute_hash;
+                flight.first_dispatch_groups[0] = dispatch.x;
+                flight.first_dispatch_groups[1] = dispatch.y;
+                flight.first_dispatch_groups[2] = dispatch.z;
+                flight.first_dispatch_indirect = dispatch.indirect;
+            }
         }
         if (flight.gpu_prof) {
             flight.gpu_prof->MarkOp(Cmd(), header->op, draw.PassOpen());
@@ -8283,6 +8361,21 @@ void Recorder::Finish(std::span<const VkSemaphore> binary_signals) {
     draw.EndSubmission();
     SubmitSegments(binary_signals);
     finished = true;
+    if (!segments.empty()) {
+        // Stall diagnostics: what the first segment contains, kept on the flight so the completion
+        // thread can describe a stalled submission without any work on the replay path.
+        flight.first_segment_ops = segments.front().op_counts;
+        flight.first_segment_value = segments.front().signal_value;
+        flight.segment_count = static_cast<u32>(segments.size());
+    }
+    if (Settings::GetDebugKnobAt(KnobNvnStallDiagnostics) && segments.size() > 1) {
+        // A submission split at an event wait owns several timeline values; the GPU can stop on any
+        // of them, so a stall on the flight's recorded value alone says nothing.
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] submission seq {} spans {} segments, values {}..{}", flight.seq,
+                 segments.size(), segments.front().signal_value,
+                 segments.back().signal_value);
+    }
     if (impl.submit_batch.batching && binary_signals.empty() && !impl.submit_batch.entries.empty()) {
         impl.submit_batch.marks.push_back({&flight, *queue.timeline, segments.back().signal_value});
     } else {
@@ -8333,6 +8426,8 @@ void Recorder::SubmitSegments(std::span<const VkSemaphore> binary_signals) {
             entry.flight = &flight;
             entry.queue_timeline = *queue.timeline;
             entry.queue_signal_value = segment.signal_value;
+            entry.op_counts = &segment.op_counts;
+            entry.segment_value = segment.signal_value;
             entry.has_gpu_work = segment.has_gpu_work;
             impl.submit_batch.entries.push_back(std::move(entry));
         }

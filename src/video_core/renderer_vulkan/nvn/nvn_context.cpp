@@ -46,13 +46,6 @@
 namespace Vulkan::Nvn {
 namespace {
 
-/// Debug knob bit (debug menu / debug_knobs): NVN completion-thread stall diagnostics. Logs a
-/// submission the completion thread has been waiting on, with the timeline value it wants, the
-/// counter's value and the semaphore, plus a warning when the head flight was never submitted.
-/// Off by default: on healthy machines a multi-second wait is normal (cold shader compiles), so it
-/// would only make noise.
-constexpr u8 KnobNvnStallDiagnostics = 5;
-
 /// The render pass the frames' framebuffers are made for: the window adapting filter's, so the
 /// presentation passes can draw into them (framebuffers are only used with compatible render
 /// passes).
@@ -211,6 +204,10 @@ Context::Impl::Impl(const Device& device_, std::mutex& submit_mutex_,
         cpu != nullptr && cpu[0] != '0') {
         options.allow_conditional_rendering = false;
     }
+    // Intel's Windows driver stops completing submissions when a pass runs under a GPU render
+    // condition (measured on OoT's save load: 3/3 with GPU conditions, 0/7 with the CPU path).
+    // Deciding them on the CPU is much slower, so it stays opt-in: EDEN_NX2_NVN_CPU_CONDITIONS=1.
+
     // Experiment: CPU-accessible pools get device-local mirrors instead of imported host memory
     // (1-2 FPS in DK: every mirror range a draw binds is uploaded and ends the render pass).
     if (const char* no_import = std::getenv("EDEN_NX2_NVN_NO_HOST_IMPORT");
@@ -1439,6 +1436,63 @@ void Context::Impl::CompleteMain() {
                                     "counter reads {} ({}) on semaphore {:#x}",
                                     flight->seq, value, counter, static_cast<int>(got),
                                     static_cast<u64>(reinterpret_cast<uintptr_t>(semaphore)));
+                        if (flight->segment_count > 1) {
+                            // The submission was split at an event wait: describe the part the GPU
+                            // can be sitting in (its first segment) by op code.
+                            std::string hist;
+                            for (size_t code = 0; code < flight->first_segment_ops.size(); ++code) {
+                                if (flight->first_segment_ops[code] == 0) {
+                                    continue;
+                                }
+                                hist += fmt::format("{}{}x{}", hist.empty() ? "" : " ", code,
+                                                    flight->first_segment_ops[code]);
+                            }
+                            LOG_WARNING(Render_Vulkan,
+                                        "[nvn] stalled submission seq {} has {} segments, first "
+                                        "value {} ops {}",
+                                        flight->seq, flight->segment_count,
+                                        flight->first_segment_value, hist.empty() ? "-" : hist);
+                            LOG_WARNING(Render_Vulkan,
+                                        "[nvn] stalled submission seq {} first dispatch: program "
+                                        "{:016x} groups {}x{}x{} indirect {:#x}",
+                                        flight->seq, flight->first_dispatch_hash,
+                                        flight->first_dispatch_groups[0],
+                                        flight->first_dispatch_groups[1],
+                                        flight->first_dispatch_groups[2],
+                                        flight->first_dispatch_indirect);
+                            LOG_WARNING(Render_Vulkan,
+                                        "[nvn] stalled submission seq {} first storage range "
+                                        "{:#x}+{:#x} zero_sized={}",
+                                        flight->seq, flight->first_storage_address,
+                                        flight->first_storage_size,
+                                        flight->first_storage_zero_sized);
+                            // Every flight still in the queue: a segment with no real work cannot
+                            // stall the GPU, so the blocker is usually another submission (often on
+                            // the other queue) that this one never gets past.
+                            std::scoped_lock queue_lock{state_mutex};
+                            u32 shown = 0;
+                            for (const std::shared_ptr<InFlight>& pending : inflight) {
+                                if (shown++ >= 6) {
+                                    break;
+                                }
+                                LOG_WARNING(Render_Vulkan,
+                                            "[nvn] inflight seq {} submitted={} value={} segments={} "
+                                            "first_dispatch={:016x} groups={}x{}x{} waits={}{}",
+                                            pending->seq, pending->submitted, pending->value,
+                                            pending->segment_count,
+                                            pending->first_dispatch_hash,
+                                            pending->first_dispatch_groups[0],
+                                            pending->first_dispatch_groups[1],
+                                            pending->first_dispatch_groups[2],
+                                            pending->first_wait_count,
+                                            pending->first_wait_count != 0
+                                                ? fmt::format(" ({})", fmt::join(
+                                                      std::span{pending->first_wait_values}.first(
+                                                          pending->first_wait_count),
+                                                      ","))
+                                                : std::string{});
+                            }
+                        }
                     }
                     std::scoped_lock lock{state_mutex};
                     if (stopping) {
