@@ -10,12 +10,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -38,6 +40,7 @@
 #include "core/hle/nvn/aapcs64.h"
 #include "core/hle/nvn/bridge.h"
 #include "core/hle/nvn/config.h"
+#include "core/hle/nvn/direct_calls.h"
 #include "core/hle/nvn/function_table.h"
 #include "core/hle/nvn/dynsym.h"
 #include "core/hle/nvn/thunk_encoding.h"
@@ -1599,7 +1602,8 @@ public:
                            [&](u64 pc, u64& cmd, const std::array<u64, 4>& values) {
                                return fx.bridge->TryDispatchScalar(fixture_owner, number, pc,
                                                                    recorder, cmd, values);
-                           })) {
+                           },
+                           Core::NoNvnDirectCall{}, keep_prediction)) {
             ++fast_calls;
             if (interrupt) {
                 jit.HaltExecution(PendingInterrupt);
@@ -1671,6 +1675,7 @@ public:
     u32 exits{};
     bool enabled{};
     bool interrupt{};
+    bool keep_prediction{};
     bool model_core_lock{};
     std::mutex core_guard;
 };
@@ -1962,6 +1967,7 @@ TEST_CASE("Dynarmic scalar NVN SVC continues at LR and submits identical records
     if (GENERATE(false, true)) {
         fast.thunk_code = Thunk::DirectSlotWords(fast.svc - Thunk::SvcBase);
     }
+    fast.keep_prediction = GENERATE(false, true);
     for (auto* f : {&stock, &fast}) {
         f->Reserve(count);
         f->Start(count, f->thunk);
@@ -2130,6 +2136,863 @@ TEST_CASE("Dynarmic scalar NVN SVC microbenchmark", "[.dynarmic-fast-svc-bench]"
                                     : "JIT fixture",
                     stock_times[stock_times.size() / 2], fast_times[fast_times.size() / 2],
                     stock_times.size());
+    }
+}
+
+namespace {
+constexpr u16 ProbeSvc = 43;
+constexpr u64 NestedMain = 0x5000;
+constexpr u64 NestedOuter = 0x5100;
+constexpr u64 NestedInner = 0x5200;
+constexpr u64 NestedTail = 0x5300;
+constexpr u64 DeepBase = 0x6000;
+constexpr u64 DeepStride = 0x40;
+constexpr u32 DeepLevels = 12;
+constexpr u32 PredictionEntries = 8;
+
+constexpr u64 DeepReturn(u32 level) {
+    return level == 0 ? NestedMain + 4 : DeepBase + (level - 1) * DeepStride + 4;
+}
+
+std::map<u64, u32> MakeDeepCode() {
+    std::map<u64, u32> code;
+    for (u32 level = 0; level < DeepLevels; ++level) {
+        const u64 base = DeepBase + level * DeepStride;
+        const bool last = level + 1 == DeepLevels;
+        code[base] = last ? 0xD63F0200 : 0x94000000 | static_cast<u32>(DeepStride / 4);
+        code[base + 4] = last ? Thunk::EncodeSvc(ProbeSvc) : 0x91000718;
+        code[base + 8] = 0xD280001E | static_cast<u32>(DeepReturn(level)) << 5;
+        code[base + 12] = 0xD65F03C0;
+    }
+    return code;
+}
+
+const std::map<u64, u32> DeepCode = MakeDeepCode();
+const std::map<u64, u32> NestedCode{
+    {NestedMain, 0xD63F02E0},
+    {NestedMain + 4, 0x91000718},
+    {NestedMain + 8, Thunk::EncodeSvc(FinishSvc)},
+    {NestedOuter, 0xAA1E03F6},
+    {NestedOuter + 4, 0xD63F0280},
+    {NestedOuter + 8, 0x91000B18},
+    {NestedOuter + 12, 0xAA1603FE},
+    {NestedOuter + 16, 0xD65F03C0},
+    {NestedInner, 0xAA1E03F5},
+    {NestedInner + 4, 0xD63F0200},
+    {NestedInner + 8, 0xD63F0200},
+    {NestedInner + 12, 0xD63F0200},
+    {NestedInner + 16, Thunk::EncodeSvc(ProbeSvc)},
+    {NestedInner + 20, 0x91001318},
+    {NestedInner + 24, 0xAA1503FE},
+    {NestedInner + 28, 0xD65F03C0},
+    {NestedTail, 0xD61F0200},
+};
+
+class DirectCore;
+thread_local DirectCore* direct_core{};
+
+struct DirectShared {
+    explicit DirectShared(bool direct, bool census = false)
+        : fx{Config{.census = census, .hle = true, .direct_calls = direct},
+             direct ? "nvn-direct" : "nvn-direct-stock"} {
+        fx.bridge->SetFunctionNames(Core::NvnHle::FunctionNames());
+        fx.bridge->SetBackendProbe(&BackendAvailable);
+        RegisterBodies();
+        fx.image = MakeSdkImage(BridgeFixture::DefaultSymbols());
+        fx.bridge->PrepareSdk({fx.image, SyntheticRegionOffset, LoadBase, "synthetic"});
+        fx.bridge->Activate(&fx.owner, RegionBase, TitleId);
+    }
+
+    void RegisterBodies();
+
+    u64 Thunk(std::string_view name) {
+        const std::string key{name};
+        if (const auto it = thunks.find(key); it != thunks.end()) {
+            return it->second;
+        }
+        fx.port.PutString(NamePointer, key);
+        fx.port.ctx.r[0] = NamePointer;
+        REQUIRE(fx.Call(FindSlot(*fx.bridge, "nvnBootstrapLoader")));
+        const u64 address = fx.port.ctx.r[0];
+        REQUIRE(address >= RegionBase);
+        thunks.emplace(key, address);
+        return address;
+    }
+
+    BridgeFixture fx;
+    NvnHleTest::Rig rig;
+    std::map<std::string, u64> thunks;
+};
+
+class DirectCore final : public Dynarmic::A64::UserCallbacks {
+public:
+    using Probe = std::function<void(Context&)>;
+
+    explicit DirectCore(DirectShared& shared_, u32 core_ = 0)
+        : shared{shared_}, core{core_}, jit{JitConfig(this)} {}
+
+    void Start(u64 target, const std::array<u64, 8>& arguments, u32 count = 1) {
+        direct_core = this;
+        std::array<u64, 31> regs{};
+        std::array<Dynarmic::A64::Vector, 32> vectors{};
+        for (size_t i = 0; i < regs.size(); ++i) {
+            regs[i] = 0xC001D00D00000000 + i;
+        }
+        for (size_t i = 0; i < vectors.size(); ++i) {
+            vectors[i] = {0xF000000000000000 | std::bit_cast<u32>(0.25f * static_cast<f32>(i + 1)),
+                          0x1111111111111111 + i};
+        }
+        std::ranges::copy(arguments, regs.begin());
+        regs[16] = target;
+        regs[25] = count;
+        jit.SetRegisters(regs);
+        jit.SetVectors(vectors);
+        jit.SetSP(NvnHleTest::Rig::SCRATCH + 0x8000);
+        jit.SetFpcr(3 << 22);
+        jit.SetFpsr(1 << 27);
+        jit.SetPstate(0xA0000000);
+        jit.SetPC(ScalarCaller);
+    }
+
+    HaltReason RunToExit() {
+        while (true) {
+            const auto halt = jit.Run();
+            if (halt != StockExit) {
+                return halt;
+            }
+            ++exits;
+            auto registers = jit.GetRegisters();
+            auto& ctx = port.ctx;
+            std::copy_n(registers.begin(), 29, ctx.r.begin());
+            ctx.fp = registers[29];
+            ctx.lr = registers[30];
+            ctx.sp = jit.GetSP();
+            ctx.pc = jit.GetPC();
+            ctx.pstate = jit.GetPstate();
+            ctx.v = jit.GetVectors();
+            ctx.fpcr = jit.GetFpcr();
+            ctx.fpsr = jit.GetFpsr();
+            if (!shared.fx.bridge->Dispatch(&shared.fx.system, port, &shared.fx.owner, last_svc)) {
+                return halt;
+            }
+            std::copy_n(ctx.r.begin(), 29, registers.begin());
+            registers[29] = ctx.fp;
+            registers[30] = ctx.lr;
+            jit.SetRegisters(registers);
+            jit.SetSP(ctx.sp);
+            jit.SetPC(ctx.pc);
+            jit.SetPstate(ctx.pstate);
+            jit.SetVectors(ctx.v);
+            jit.SetFpcr(ctx.fpcr);
+            jit.SetFpsr(ctx.fpsr);
+            jit.ClearExclusiveState();
+        }
+    }
+
+    bool Invoke(std::string_view name, const std::array<u64, 8>& arguments) {
+        Start(shared.Thunk(name), arguments);
+        return RunToExit() == FinishExit;
+    }
+
+    std::optional<u32> MemoryReadCode(u64 pc) override {
+        static constexpr std::array<u32, 4> caller_code{
+            0xD63F0200,
+            0x71000739,
+            0x54FFFFC1,
+            Thunk::EncodeSvc(FinishSvc),
+        };
+        if (pc >= ScalarCaller && pc - ScalarCaller < sizeof(caller_code)) {
+            return caller_code[(pc - ScalarCaller) / sizeof(u32)];
+        }
+        if (const auto it = NestedCode.find(pc); it != NestedCode.end()) {
+            return it->second;
+        }
+        if (const auto it = DeepCode.find(pc); it != DeepCode.end()) {
+            return it->second;
+        }
+        if (pc >= RegionBase && pc - RegionBase < Thunk::CodeBytes) {
+            const u64 offset = pc - RegionBase;
+            return shared.fx.bridge->SlotCode(static_cast<u32>(offset / Thunk::SlotBytes))
+                [offset % Thunk::SlotBytes / sizeof(u32)];
+        }
+        return std::nullopt;
+    }
+
+    void CallSVC(u32 number) override {
+        last_svc = number;
+        if (number == FinishSvc) {
+            jit.HaltExecution(FinishExit);
+            return;
+        }
+        if (number == ProbeSvc) {
+            const u64 resume = jit.GetPC();
+            predicted_returns.push_back(jit.DropPredictedReturn());
+            for (const u64 expected : expected_returns) {
+                jit.SetPC(expected);
+                predicted_returns.push_back(jit.DropPredictedReturn());
+            }
+            jit.SetPC(resume);
+            return;
+        }
+        auto& bridge = *shared.fx.bridge;
+        if (bridge.DirectCallsOn() &&
+            Core::TryNvnScalarSvc(
+                jit, number,
+                [&](u64 pc, auto& words) {
+                    if (pc < RegionBase || pc - RegionBase >= Thunk::CodeBytes) {
+                        return false;
+                    }
+                    words = bridge.SlotCode(static_cast<u32>((pc - RegionBase) / Thunk::SlotBytes));
+                    return true;
+                },
+                [](u64, u64&, const std::array<u64, 4>&) { return false; },
+                [&](u64 pc) {
+                    return Core::RunNvnDirectCall(jit, pc, host_mxcsr, [&](Context& ctx) {
+                        return bridge.TryDispatchDirect(shared.fx.system, &shared.fx.owner, number,
+                                                        ctx, core);
+                    });
+                },
+                keep_prediction)) {
+            ++fast_calls;
+            predicted_calls += count_predicted && jit.DropPredictedReturn();
+            if (after_call) {
+                after_call();
+            }
+            if (interrupt) {
+                jit.HaltExecution(PendingInterrupt);
+            }
+            return;
+        }
+        jit.HaltExecution(StockExit);
+    }
+
+    void ExceptionRaised(u64, Dynarmic::A64::Exception) override {
+        jit.HaltExecution(HaltReason::MemoryAbort);
+    }
+    u64 MemoryRead(u64, size_t) override {
+        return 0;
+    }
+    Dynarmic::A64::Vector MemoryRead128(u64) override {
+        return {};
+    }
+    void MemoryWrite(u64, u64, size_t) override {}
+    void MemoryWrite128(u64, Dynarmic::A64::Vector) override {}
+    void AddTicks(u64) override {}
+    u64 GetTicksRemaining() override {
+        return 0;
+    }
+    u64 GetCNTPCT() override {
+        return 0;
+    }
+
+    static Dynarmic::A64::UserConfig JitConfig(DirectCore* callbacks) {
+        Dynarmic::A64::UserConfig config{};
+        config.callbacks = callbacks;
+        config.enable_cycle_counting = false;
+        config.wall_clock_cntpct = true;
+        config.code_cache_size = 8 * 1024 * 1024;
+        return config;
+    }
+
+    static void Body(Core::System&, Context& ctx) {
+        auto& self = *direct_core;
+        ++self.bodies;
+        if (self.probe) {
+            self.probe(ctx);
+            return;
+        }
+        auto& rig = self.shared.rig;
+        rig.runtime.Run(ctx, rig.memory, rig.recorder,
+                        rig.registry.Handlers().at(VideoCommon::Nvn::g_current_nvn_call));
+    }
+
+    DirectShared& shared;
+    const u32 core;
+    FakePort port;
+    Probe probe;
+    u32 host_mxcsr{_mm_getcsr()};
+    u32 last_svc{};
+    u32 fast_calls{};
+    u32 exits{};
+    u32 bodies{};
+    bool interrupt{};
+    bool keep_prediction{true};
+    bool count_predicted{};
+    std::function<void()> after_call;
+    u32 predicted_calls{};
+    std::vector<u64> expected_returns;
+    std::vector<bool> predicted_returns;
+    Dynarmic::A64::Jit jit;
+};
+
+void DirectShared::RegisterBodies() {
+    const auto names = Core::NvnHle::FunctionNames();
+    for (u32 id = 0; id < names.size(); ++id) {
+        if (rig.registry.Handlers().contains(names[id])) {
+            fx.bridge->RegisterHle(id, &DirectCore::Body);
+        }
+    }
+}
+
+constexpr u64 DirectPool = NvnHleTest::Rig::Obj(1);
+constexpr u64 DirectQueue = NvnHleTest::Rig::Obj(2);
+constexpr u64 DirectCommands = NvnHleTest::Rig::Obj(3);
+constexpr u64 DirectBuilder = NvnHleTest::Rig::Obj(4);
+constexpr u64 DirectBuffer = NvnHleTest::Rig::Obj(5);
+constexpr u64 DirectData = NvnHleTest::Rig::SCRATCH + 0x1000;
+
+void PrepareDirectObjects(NvnHleTest::Rig& rig) {
+    using NvnHleTest::Rig;
+    REQUIRE(rig.recorder.MemoryPoolInitialize(DirectPool, Rig::STORAGE, Rig::STORAGE_SIZE, 0x22));
+    REQUIRE(rig.recorder.QueueInitialize(DirectQueue));
+    REQUIRE(rig.recorder.CommandBufferInitialize(DirectCommands));
+    REQUIRE(rig.recorder.BufferInitialize(DirectBuffer, DirectPool, 0x4000, 0x800));
+}
+
+void PrepareDirectCase(NvnHleTest::Rig& rig) {
+    for (u32 i = 0; i < 0x400; ++i) {
+        rig.memory.Put<u32>(DirectData + i * sizeof(u32), i % 7);
+    }
+    rig.memory.Put(DirectBuilder, std::array<u64, 4>{0x1234, DirectPool, 0x8000, 0x400});
+    rig.recorder.AddCommandMemory(DirectCommands, DirectPool, 0x20000, 0x10000);
+    rig.recorder.BeginRecording(DirectCommands);
+}
+
+u64 DirectObjectFor(std::string_view name) {
+    return name.starts_with("nvnCommandBuffer")   ? DirectCommands
+           : name.starts_with("nvnBufferBuilder") ? DirectBuilder
+                                                  : DirectBuffer;
+}
+}
+
+TEST_CASE("NVN direct calls are a fixed list of functions that have a body",
+          "[nvn][dynarmic-direct]") {
+    const auto names = Core::NvnHle::FunctionNames();
+    NvnHleTest::Rig rig;
+    for (const std::string_view name : Core::NvnHle::DirectCalls) {
+        CAPTURE(name);
+        CHECK(std::ranges::find(names, name) != names.end());
+        CHECK(rig.registry.Handlers().contains(name));
+    }
+    for (const std::string_view name : names) {
+        const bool listed = Core::NvnHle::IsDirectCall(name);
+        CAPTURE(name);
+        CHECK((!listed || name.starts_with("nvnBuffer") || name.starts_with("nvnCommandBuffer")));
+        for (const std::string_view part : {"MappedRange", "Sync", "Event", "Program", "Dlss"}) {
+            CHECK((!listed || !name.contains(part)));
+        }
+    }
+    CHECK_FALSE(Core::NvnHle::IsDirectCall("nvnUnknownCall"));
+
+    CHECK(Config{}.direct_calls);
+    CHECK(Config{}.return_prediction);
+}
+
+TEST_CASE("NVN direct calls give the same results as the full path", "[nvn][dynarmic-direct]") {
+    using NvnHleTest::Rig;
+    DirectShared stock_shared{false};
+    DirectShared fast_shared{true};
+    DirectCore stock{stock_shared};
+    DirectCore fast{fast_shared};
+    for (auto* f : {&stock, &fast}) {
+        PrepareDirectObjects(f->shared.rig);
+    }
+    const auto stats = [](DirectCore& f) {
+        return std::bit_cast<std::array<u64, sizeof(RecorderStats) / sizeof(u64)>>(
+            f.shared.rig.recorder.Stats());
+    };
+    const std::array<std::array<u64, 7>, 5> patterns{{
+        {1, 2, 3, 4, 5, 6, 7},
+        {DirectData, DirectData + 0x100, DirectData + 0x200, DirectData + 0x300, 4, 5, 6},
+        {0xABCD000000000001, DirectData, 0x40, DirectData + 0x80, 1, 2, 3},
+        {0, 2, DirectData, DirectData + 0x100, DirectData + 0x200, DirectData + 0x300, 0},
+        {~u64{0}, 0xFFFFFFFF80000000, 0x7FFFFFFF, 0x80000000, ~u64{0}, 0, ~u64{0}},
+    }};
+    size_t recorded = 0;
+    u32 calls = 0;
+    for (const std::string_view name : Core::NvnHle::DirectCalls) {
+        bool records = false;
+        for (size_t pattern = 0; pattern <= patterns.size(); ++pattern) {
+            CAPTURE(name, pattern);
+            std::array<u64, 8> arguments{DirectObjectFor(name), DirectBuilder};
+            if (pattern < patterns.size()) {
+                std::ranges::copy(patterns[pattern], arguments.begin() + 1);
+            }
+            const u64 before = fast_shared.rig.recorder.Stats().records_recorded;
+            for (auto* f : {&stock, &fast}) {
+                PrepareDirectCase(f->shared.rig);
+                REQUIRE(f->Invoke(name, arguments));
+            }
+            ++calls;
+            records |= fast_shared.rig.recorder.Stats().records_recorded != before;
+            REQUIRE(stock.exits == calls);
+            REQUIRE(fast.exits == 0);
+            REQUIRE(fast.fast_calls == calls);
+            REQUIRE(stock.jit.GetRegisters() == fast.jit.GetRegisters());
+            REQUIRE(stock.jit.GetVectors() == fast.jit.GetVectors());
+            REQUIRE(stock.jit.GetSP() == fast.jit.GetSP());
+            REQUIRE(stock.jit.GetPC() == fast.jit.GetPC());
+            REQUIRE(stock.jit.GetPstate() == fast.jit.GetPstate());
+            REQUIRE(stock.jit.GetFpcr() == fast.jit.GetFpcr());
+            REQUIRE(stock.jit.GetFpsr() == fast.jit.GetFpsr());
+            for (auto* f : {&stock, &fast}) {
+                auto& recorder = f->shared.rig.recorder;
+                if (const u64 handle = recorder.EndRecording(DirectCommands)) {
+                    recorder.QueueSubmitCommands(DirectQueue, std::array{handle});
+                }
+            }
+            REQUIRE(stats(stock) == stats(fast));
+            REQUIRE(std::memcmp(stock_shared.rig.memory.Pointer(Rig::BASE),
+                                fast_shared.rig.memory.Pointer(Rig::BASE), Rig::MEMORY_SIZE) == 0);
+            auto& expected = stock_shared.rig.sink.submissions;
+            auto& actual = fast_shared.rig.sink.submissions;
+            REQUIRE(expected.size() == actual.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                REQUIRE(expected[i].lists == actual[i].lists);
+            }
+            for (auto* f : {&stock, &fast}) {
+                auto& sink = f->shared.rig.sink;
+                if (!sink.submissions.empty()) {
+                    sink.Complete(sink.submissions.back().seq);
+                }
+                sink.submissions.clear();
+            }
+        }
+        recorded += records;
+    }
+    CHECK(recorded >= 80);
+    CHECK(stock.bodies == fast.bodies);
+}
+
+TEST_CASE("NVN direct calls keep every argument, result and register rule",
+          "[nvn][dynarmic-direct]") {
+    DirectShared stock_shared{false};
+    DirectShared fast_shared{true};
+    DirectCore stock{stock_shared};
+    DirectCore fast{fast_shared};
+    for (auto* f : {&stock, &fast}) {
+        auto& memory = f->shared.rig.memory;
+        for (u32 i = 0; i < 8; ++i) {
+            memory.Put<u64>(NvnHleTest::Rig::SCRATCH + 0x8000 + i * 8,
+                            i < 3 ? 0xFEDCBA9800000000ULL + i : std::bit_cast<u32>(1.5f + i));
+        }
+        memory.Put(DirectData, std::array<u32, 6>{9, 8, 7, 6, 5, 4});
+        f->probe = [f, &memory](Context& ctx) {
+            Aapcs64::ArgCursor args{ctx, memory};
+            Aapcs64::ReturnWriter ret{ctx, memory};
+            std::array<u32, 6> composite{};
+            u64 sum = args.NextU64() * 3 + args.NextU32() * 5 + args.NextU16() * 7;
+            REQUIRE(args.NextComposite(composite.data(), sizeof(composite)));
+            for (const u32 value : composite) {
+                sum = sum * 31 + value;
+            }
+            for (u32 i = 0; i < 7; ++i) {
+                sum = sum * 31 + args.NextU64();
+            }
+            f32 floats = 0.0f;
+            for (u32 i = 0; i < 10; ++i) {
+                floats = floats * 2.0f + args.NextF32();
+            }
+            volatile f32 third = 3.0f;
+            floats += 1.0f / third;
+            CHECK((_mm_getcsr() & 0xFFC0) == (f->host_mxcsr & 0xFFC0));
+            CHECK(ctx.sp == NvnHleTest::Rig::SCRATCH + 0x8000);
+            CHECK(ctx.lr == ScalarCaller + sizeof(u32));
+            CHECK(ctx.fp == 0xC001D00D0000001D);
+            ret.SetI128({sum, ~sum});
+            ret.SetF32(floats);
+        };
+        REQUIRE(f->Invoke("nvnCommandBufferDrawElementsInstanced",
+                          {0x123456789ABCDEF0, 0xAAAA00000001, 0xBBBB0002, DirectData, 5, 6, 7, 8}));
+        CHECK(f->jit.GetRegister(1) == ~f->jit.GetRegister(0));
+        CHECK(f->jit.GetFpcr() == 3 << 22);
+        CHECK(f->jit.GetFpsr() == 1 << 27);
+        CHECK(f->bodies == 1);
+    }
+    CHECK(stock.exits == 1);
+    CHECK(fast.fast_calls == 1);
+    CHECK(stock.jit.GetRegisters() == fast.jit.GetRegisters());
+    CHECK(stock.jit.GetVectors() == fast.jit.GetVectors());
+}
+
+TEST_CASE("NVN direct calls keep the guest's return prediction in step",
+          "[nvn][dynarmic-direct]") {
+    DirectShared shared{true};
+    DirectCore f{shared};
+    f.keep_prediction = GENERATE(false, true);
+    f.probe = [](Context&) {};
+    const u64 thunk = shared.Thunk("nvnBufferFinalize");
+    const auto run = [&](u64 inner, u64 outer = NestedOuter) {
+        f.Start(thunk, {});
+        auto registers = f.jit.GetRegisters();
+        registers[20] = inner;
+        registers[23] = outer;
+        registers[24] = 0;
+        f.jit.SetRegisters(registers);
+        f.jit.SetPC(NestedMain);
+        f.predicted_returns.clear();
+        f.fast_calls = 0;
+        return f.RunToExit();
+    };
+    SECTION("after several calls every enclosing return is predicted") {
+        for (int pass = 0; pass < 3; ++pass) {
+            f.expected_returns = {NestedOuter + 8, NestedMain + 4};
+            REQUIRE(run(NestedInner) == FinishExit);
+            CHECK(f.jit.GetRegister(24) == 7);
+            CHECK(f.jit.GetRegister(30) == NestedMain + 4);
+            CHECK(f.fast_calls == 3);
+            const bool kept = f.keep_prediction;
+            CHECK(f.predicted_returns == std::vector<bool>{true, kept, kept});
+        }
+    }
+    SECTION("the call's own return is predicted, also from a tail position") {
+        f.count_predicted = true;
+        for (const u64 inner : {NestedInner, NestedTail}) {
+            const u32 before = f.predicted_calls;
+            REQUIRE(run(inner) == FinishExit);
+            CHECK(f.jit.GetRegister(24) == (inner == NestedTail ? 3 : 7));
+            CHECK(f.predicted_calls - before == (f.keep_prediction ? f.fast_calls : 0));
+        }
+    }
+    SECTION("a tail call returns to the caller's caller") {
+        for (int pass = 0; pass < 3; ++pass) {
+            REQUIRE(run(NestedTail) == FinishExit);
+            CHECK(f.jit.GetRegister(24) == 3);
+            CHECK(f.fast_calls == 1);
+        }
+    }
+    SECTION("a call entered by a jump drops only its own prediction") {
+        std::vector<bool> kept_entries;
+        f.after_call = [&] {
+            const u64 resume = f.jit.GetPC();
+            for (const u64 expected : {NestedOuter + 8, NestedMain + 4}) {
+                f.jit.SetPC(expected);
+                kept_entries.push_back(f.jit.DropPredictedReturn());
+            }
+            f.jit.SetPC(resume);
+        };
+        REQUIRE(run(NestedTail) == FinishExit);
+        CHECK(f.jit.GetRegister(24) == 3);
+        CHECK(kept_entries == std::vector<bool>(2, f.keep_prediction));
+    }
+    SECTION("nesting deeper than the prediction buffer") {
+        const bool probe_callers = GENERATE(false, true);
+        f.expected_returns.clear();
+        for (u32 level = DeepLevels; probe_callers && level-- > 0;) {
+            f.expected_returns.push_back(DeepReturn(level));
+        }
+        std::vector<bool> expected(1 + f.expected_returns.size(), false);
+        const size_t survivors = f.keep_prediction ? PredictionEntries - 2 : 0;
+        std::fill_n(expected.begin(), (std::min)(expected.size(), 1 + survivors), true);
+        for (int pass = 0; pass < 3; ++pass) {
+            REQUIRE(run(0, DeepBase) == FinishExit);
+            CHECK(f.jit.GetRegister(24) == DeepLevels);
+            CHECK(f.fast_calls == 1);
+            CHECK(f.predicted_returns == expected);
+        }
+    }
+    SECTION("code invalidated between the call and its return") {
+        const bool everything = GENERATE(false, true);
+        f.after_call = [&] {
+            if (everything) {
+                f.jit.ClearCache();
+            } else {
+                f.jit.InvalidateCacheRange(NestedInner, 0x100);
+            }
+        };
+        f.expected_returns = {NestedOuter + 8, NestedMain + 4};
+        for (int pass = 0; pass < 3; ++pass) {
+            auto halt = run(NestedInner);
+            u32 resumed = 0;
+            while (halt == HaltReason::CacheInvalidation && resumed < 8) {
+                CHECK(f.jit.GetPC() == NestedInner + 8 + resumed * sizeof(u32));
+                ++resumed;
+                halt = f.jit.Run();
+            }
+            REQUIRE(halt == FinishExit);
+            CHECK(resumed == 3);
+            CHECK(f.jit.GetRegister(24) == 7);
+            CHECK(f.predicted_returns == std::vector<bool>{true, false, false});
+        }
+    }
+    SECTION("without a matching entry nothing is dropped") {
+        REQUIRE(run(NestedInner) == FinishExit);
+        f.jit.SetPC(0x7000);
+        CHECK_FALSE(f.jit.DropPredictedReturn());
+        CHECK_FALSE(f.jit.DropPredictedReturn());
+    }
+    SECTION("a halt inside a nested call") {
+        f.interrupt = true;
+        f.expected_returns = {NestedOuter + 8, NestedMain + 4};
+        REQUIRE(run(NestedInner) == PendingInterrupt);
+        CHECK(f.jit.GetPC() == NestedInner + 8);
+        REQUIRE(f.jit.Run() == PendingInterrupt);
+        CHECK(f.jit.GetPC() == NestedInner + 12);
+        REQUIRE(f.jit.Run() == PendingInterrupt);
+        CHECK(f.jit.GetPC() == NestedInner + 16);
+        REQUIRE(f.jit.Run() == FinishExit);
+        CHECK(f.jit.GetRegister(24) == 7);
+        const bool kept = f.keep_prediction;
+        CHECK(f.predicted_returns == std::vector<bool>{true, kept, kept});
+    }
+    CHECK(f.exits == 0);
+}
+
+TEST_CASE("NVN direct calls honor a halt that arrives during the call", "[nvn][dynarmic-direct]") {
+    DirectShared shared{true};
+    DirectCore f{shared};
+    f.keep_prediction = GENERATE(false, true);
+    const bool other_thread = GENERATE(false, true);
+    f.interrupt = !other_thread;
+    f.probe = [&](Context& ctx) {
+        ctx.r[0] = 77;
+        if (other_thread) {
+            std::thread{[&] { f.jit.HaltExecution(PendingInterrupt); }}.join();
+        }
+    };
+    const u64 thunk = shared.Thunk("nvnBufferFinalize");
+    f.Start(thunk, {}, 2);
+    REQUIRE(f.jit.Run() == PendingInterrupt);
+    CHECK(f.bodies == 1);
+    CHECK(f.jit.GetRegister(0) == 77);
+    CHECK(f.jit.GetRegister(25) == 2);
+    CHECK(f.jit.GetRegister(30) == ScalarCaller + sizeof(u32));
+    CHECK(f.jit.GetPC() == ScalarCaller + sizeof(u32));
+    REQUIRE(f.jit.Run() == PendingInterrupt);
+    CHECK(f.bodies == 2);
+    REQUIRE(f.jit.Run() == FinishExit);
+    CHECK(f.jit.GetRegister(25) == 0);
+    CHECK(f.exits == 0);
+}
+
+TEST_CASE("NVN direct calls leave every other case to the full path", "[nvn][dynarmic-direct]") {
+    SECTION("a call that is not on the list") {
+        DirectShared shared{true};
+        DirectCore f{shared};
+        f.probe = [](Context&) {};
+        for (const char* name : {"nvnQueueFinish", "nvnBufferFlushMappedRange",
+                                 "nvnCommandBufferBindProgram", "nvnSyncWait"}) {
+            CAPTURE(name);
+            const u64 thunk = shared.Thunk(name);
+            const u32 slot = static_cast<u32>((thunk - RegionBase) / Thunk::SlotBytes);
+            CHECK(shared.fx.bridge->SlotCode(slot) == Thunk::SlotWords(slot));
+            const u32 exits = f.exits;
+            REQUIRE(f.Invoke(name, {}));
+            CHECK(f.exits == exits + 1);
+        }
+        CHECK(f.fast_calls == 0);
+    }
+    SECTION("the switch is off") {
+        DirectShared shared{false};
+        const u64 thunk = shared.Thunk("nvnBufferFinalize");
+        const u32 slot = static_cast<u32>((thunk - RegionBase) / Thunk::SlotBytes);
+        CHECK(shared.fx.bridge->SlotCode(slot) == Thunk::SlotWords(slot));
+        Context ctx{};
+        ctx.pc = thunk + sizeof(u32);
+        CHECK_FALSE(shared.fx.bridge->TryDispatchDirect(shared.fx.system, &shared.fx.owner,
+                                                        Thunk::SvcBase + slot, ctx));
+    }
+    SECTION("call counting") {
+        DirectShared shared{true, true};
+        DirectCore f{shared};
+        f.probe = [](Context&) {};
+        REQUIRE(f.Invoke("nvnBufferFinalize", {}));
+        CHECK(f.fast_calls == 0);
+        CHECK(f.exits == 1);
+    }
+    SECTION("another process") {
+        DirectShared shared{true};
+        const u64 thunk = shared.Thunk("nvnBufferFinalize");
+        const u32 slot = static_cast<u32>((thunk - RegionBase) / Thunk::SlotBytes);
+        Context ctx{};
+        ctx.pc = thunk + sizeof(u32);
+        CHECK_FALSE(shared.fx.bridge->TryDispatchDirect(shared.fx.system, &shared,
+                                                        Thunk::SvcBase + slot, ctx));
+        ctx.pc += Thunk::SlotBytes;
+        CHECK_FALSE(shared.fx.bridge->TryDispatchDirect(shared.fx.system, &shared.fx.owner,
+                                                        Thunk::SvcBase + slot, ctx));
+    }
+    SECTION("a stop waits for the running call and refuses the next one") {
+        DirectShared shared{true};
+        DirectCore f{shared};
+        std::atomic<bool> stopped{};
+        std::thread stopper;
+        f.probe = [&](Context&) {
+            if (stopper.joinable()) {
+                return;
+            }
+            stopper = std::thread{[&] {
+                shared.fx.bridge->Stop();
+                stopped = true;
+            }};
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            CHECK_FALSE(stopped.load());
+        };
+        const u64 thunk = shared.Thunk("nvnBufferFinalize");
+        f.Start(thunk, {});
+        REQUIRE(f.jit.Run() == FinishExit);
+        stopper.join();
+        CHECK(f.fast_calls == 1);
+        f.Start(thunk, {});
+        REQUIRE(f.jit.Run() == StockExit);
+        CHECK(f.bodies == 1);
+    }
+}
+
+TEST_CASE("NVN direct calls do not change the thunk layout of a save state",
+          "[nvn][dynarmic-direct]") {
+    DirectShared off{false};
+    DirectShared on{true};
+    const auto expected = off.fx.bridge->CaptureSaveState();
+    const auto actual = on.fx.bridge->CaptureSaveState();
+    CHECK(actual.next_slot == expected.next_slot);
+    REQUIRE(actual.slots.size() == expected.slots.size());
+    CHECK(on.fx.bridge->CheckFreshSaveState(expected.next_slot, expected.slots,
+                                            expected.binding_queues) == "");
+    for (u32 slot = 0; slot < Thunk::SlotCount; ++slot) {
+        CHECK(on.fx.bridge->SlotCode(slot) == off.fx.bridge->SlotCode(slot));
+    }
+}
+
+TEST_CASE("NVN direct calls from several cores at once", "[nvn][dynarmic-direct]") {
+    using NvnHleTest::Rig;
+    constexpr u32 cores = Core::Hardware::NUM_CPU_CORES;
+    constexpr u32 rounds = 400;
+    DirectShared shared{true};
+    auto& rig = shared.rig;
+    REQUIRE(rig.recorder.MemoryPoolInitialize(DirectPool, Rig::STORAGE, Rig::STORAGE_SIZE, 0x22));
+    REQUIRE(rig.recorder.QueueInitialize(DirectQueue));
+    struct Step {
+        const char* name;
+        std::array<u64, 8> arguments;
+    };
+    const auto steps = [](u32 core, u32 round) {
+        const u64 base = Rig::Obj(16 + core * 8);
+        const u64 commands = base;
+        const u64 buffer = base + 0x100;
+        const u64 builder = base + 0x200;
+        const u64 data = base + 0x300;
+        return std::vector<Step>{
+            {"nvnBufferBuilderSetStorage", {builder, DirectPool, 0x1000 * core + 0x40 * round, 64}},
+            {"nvnBufferInitialize", {buffer, builder}},
+            {"nvnBufferGetAddress", {buffer}},
+            {"nvnCommandBufferAddCommandMemory", {commands, DirectPool, 0x40000 + 0x4000 * core, 0x4000}},
+            {"nvnCommandBufferBeginRecording", {commands}},
+            {"nvnCommandBufferSetBlendColor", {commands, data}},
+            {"nvnCommandBufferSetDepthRange", {commands}},
+            {"nvnCommandBufferSetSampleMask", {commands, core * 1000 + round}},
+            {"nvnCommandBufferDrawArrays", {commands, 4, round, 3}},
+            {"nvnBufferFinalize", {buffer}},
+            {"nvnCommandBufferEndRecording", {commands}},
+        };
+    };
+    for (const Step& step : steps(0, 0)) {
+        (void)shared.Thunk(step.name);
+    }
+    for (u32 core = 0; core < cores; ++core) {
+        const u64 base = Rig::Obj(16 + core * 8);
+        REQUIRE(rig.recorder.CommandBufferInitialize(base));
+        rig.memory.Put(base + 0x300, std::array<f32, 4>{0.5f, 1.0f, static_cast<f32>(core), 2.0f});
+    }
+    std::array<std::unique_ptr<DirectCore>, cores> guests;
+    for (u32 core = 0; core < cores; ++core) {
+        guests[core] = std::make_unique<DirectCore>(shared, core);
+    }
+    std::atomic<u32> failures{};
+    std::array<u64, cores> handles{};
+    std::atomic<bool> done{};
+    std::vector<std::thread> threads;
+    for (u32 core = 0; core < cores; ++core) {
+        threads.emplace_back([&, core] {
+            auto& guest = *guests[core];
+            for (u32 round = 0; round < rounds; ++round) {
+                for (const Step& step : steps(core, round)) {
+                    guest.Start(shared.thunks.at(step.name), step.arguments);
+                    if (guest.RunToExit() != FinishExit) {
+                        ++failures;
+                    }
+                }
+                handles[core] = guest.jit.GetRegister(0);
+            }
+        });
+    }
+    std::thread registrar{[&] {
+        const auto names = Core::NvnHle::FunctionNames();
+        const auto id = static_cast<u32>(std::ranges::find(names, "nvnBufferFinalize") -
+                                         names.begin());
+        while (!done) {
+            shared.fx.bridge->RegisterHle(id, &DirectCore::Body);
+            std::this_thread::sleep_for(std::chrono::microseconds{200});
+        }
+    }};
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    done = true;
+    registrar.join();
+    CHECK(failures == 0);
+    u64 fast_calls = 0;
+    for (const auto& guest : guests) {
+        CHECK(guest->bodies == rounds * steps(0, 0).size());
+        CHECK(guest->fast_calls + guest->exits == guest->bodies);
+        fast_calls += guest->fast_calls;
+    }
+    CHECK(fast_calls > cores * rounds * steps(0, 0).size() / 2);
+    const auto stats = rig.recorder.Stats();
+    CHECK(stats.stale_serial == 0);
+    CHECK(stats.tag_mismatch == 0);
+    CHECK(stats.reinitialized_objects == 0);
+    CHECK(stats.records_dropped == 0);
+    DirectShared reference_shared{false};
+    auto& reference = reference_shared.rig;
+    REQUIRE(reference.recorder.MemoryPoolInitialize(DirectPool, Rig::STORAGE, Rig::STORAGE_SIZE,
+                                                    0x22));
+    REQUIRE(reference.recorder.QueueInitialize(DirectQueue));
+    DirectCore expected{reference_shared};
+    for (u32 core = 0; core < cores; ++core) {
+        const u64 base = Rig::Obj(16 + core * 8);
+        REQUIRE(reference.recorder.CommandBufferInitialize(base));
+        reference.memory.Put(base + 0x300,
+                             std::array<f32, 4>{0.5f, 1.0f, static_cast<f32>(core), 2.0f});
+        for (const Step& step : steps(core, rounds - 1)) {
+            REQUIRE(expected.Invoke(step.name, step.arguments));
+        }
+        CHECK(expected.jit.GetRegister(0) == handles[core]);
+        REQUIRE(reference.recorder.QueueSubmitCommands(DirectQueue, std::array{handles[core]}));
+        REQUIRE(rig.recorder.QueueSubmitCommands(DirectQueue, std::array{handles[core]}));
+        CHECK(reference.sink.submissions.back().lists == rig.sink.submissions.back().lists);
+    }
+}
+
+TEST_CASE("NVN direct call microbenchmark", "[.dynarmic-direct-bench]") {
+    constexpr u32 count = 32768;
+    DirectShared stock_shared{false};
+    DirectShared fast_shared{true};
+    DirectCore stock{stock_shared};
+    DirectCore plain{fast_shared};
+    DirectCore paired{fast_shared, 1};
+    plain.keep_prediction = false;
+    for (const char* name : {"nvnBufferSetDebugLabel", "nvnBufferGetSize"}) {
+        std::array<std::array<double, 9>, 3> times{};
+        for (auto* shared : {&stock_shared, &fast_shared}) {
+            PrepareDirectObjects(shared->rig);
+        }
+        for (size_t batch = 0; batch < times[0].size(); ++batch) {
+            size_t row = 0;
+            for (auto* f : {&stock, &plain, &paired}) {
+                f->Start(f->shared.Thunk(name), {DirectBuffer}, count);
+                const auto start = std::chrono::steady_clock::now();
+                REQUIRE(f->RunToExit() == FinishExit);
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                times[row++][batch] =
+                    std::chrono::duration<double, std::nano>(elapsed).count() / count;
+            }
+        }
+        for (auto& row : times) {
+            std::ranges::sort(row);
+        }
+        std::printf("%s: median ns/call, full path %.1f, direct %.1f, direct with return prediction %.1f\n",
+                    name, times[0][4], times[1][4], times[2][4]);
     }
 }
 #endif

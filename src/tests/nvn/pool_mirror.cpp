@@ -80,6 +80,28 @@ TEST_CASE("NVN pool mirror pages: InvalidateAll forgets every page", "[nvn]") {
     REQUIRE(runs == Runs{{64 * PAGE, 66 * PAGE}});
 }
 
+TEST_CASE("NVN pool mirror pages: a whole take leaves nothing to scan until the next write",
+          "[nvn]") {
+    MirrorPages pages{130 * PAGE};
+    CHECK(pages.MayHaveInvalid());
+    Runs runs;
+    pages.TakeInvalid(0, 64 * PAGE, runs);
+    CHECK(pages.MayHaveInvalid());
+    pages.TakeInvalid(0, 130 * PAGE, runs);
+    CHECK_FALSE(pages.MayHaveInvalid());
+    CHECK(pages.AllValid(0, 130 * PAGE));
+    runs.clear();
+    pages.TakeInvalid(0, 130 * PAGE, runs);
+    CHECK(runs.empty());
+    pages.Invalidate(129 * PAGE, 8);
+    CHECK(pages.MayHaveInvalid());
+    pages.TakeInvalid(0, 130 * PAGE, runs);
+    REQUIRE(runs.size() == 1);
+    CHECK(runs[0] == std::pair<u64, u64>{129 * PAGE, 130 * PAGE});
+    pages.InvalidateAll();
+    CHECK(pages.MayHaveInvalid());
+}
+
 TEST_CASE("NVN pool mirror pages: Set marks pages and TakeInvalidWithin takes only those",
           "[nvn]") {
     MirrorPages pages{256 * PAGE};

@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <string_view>
@@ -67,6 +68,13 @@ public:
         std::memset(region.data, 0, size);
         regions.push_back(std::move(region));
         return regions.back().data;
+    }
+    void Alias(u64 va, u8* data, size_t size) {
+        Region region;
+        region.base = va;
+        region.size = size;
+        region.data = data;
+        regions.push_back(std::move(region));
     }
     bool Read(u64 va, void* dst, size_t size) override {
         auto* out = static_cast<u8*>(dst);
@@ -1466,6 +1474,152 @@ TEST_CASE("NVN storage VRAM: a written range of a refused pool goes through a co
         }
     }
 }
+
+TEST_CASE("NVN storage shadow: a pool split over host runs shadows ranges inside one run",
+          "[nvn][compute]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    const bool storage_vram = GENERATE(false, true);
+    const bool enabled = GENERATE(false, true);
+    INFO("storage_vram " << storage_vram << " enabled " << enabled);
+    constexpr u64 RUN = 64_KiB;
+    constexpr u64 COPY = POOL_VA + RUN + 0x3000;
+    FakeMemory memory;
+    u8* first = memory.Add(POOL_VA, RUN);
+    u8* second = memory.Add(POOL_VA + RUN, RUN);
+    std::memset(first, 0xCD, RUN);
+    std::memset(second, 0xCD, RUN);
+    Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr,
+                                 {.early_submit = false,
+                                  .try_storage_vram = storage_vram,
+                                  .refused_shadow = enabled});
+    context.SetGuestMemory(&memory);
+    context.CreatePool(
+        {.serial = 1, .guest_address = POOL_VA, .size = 2 * RUN, .flags = POOL_CPU_CACHED});
+    context.CreateProgram(
+        MakeProgram(PROGRAM, FillProgramBase(0x20, 100), {.uniform = 1, .storage = 1}));
+    context.CreateProgram(
+        MakeProgram(PROGRAM_2, FillProgramBase(0x20, 200), {.uniform = 1, .storage = 1}));
+    context.CreateProgram(
+        MakeProgram(PROGRAM_COPY, CopyPlusOneProgram(), {.uniform = 1, .storage = 2}));
+    u64 seq = 0;
+    const auto run = [&](std::vector<u64> list) {
+        PushEnd(list);
+        context.Submit(
+            MakeSubmission(++seq, std::move(list), {1, PROGRAM, PROGRAM_2, PROGRAM_COPY}));
+        REQUIRE(context.Wait(seq, 20s));
+    };
+    const u64 target = POOL_VA + RUN + 0x1000;
+    std::vector<u64> list;
+    Dispatch(list, PROGRAM, target, 4096, 6);
+    Dispatch(list, PROGRAM_2, target, 4096, 3);
+    Push(list, VC::Op::CopyBufferToBuffer,
+         VC::CopyBufferToBufferPayload{.src = target, .dst = COPY, .size = 32});
+    run(std::move(list));
+    if (context.Stats().pools_split_imported == 0) {
+        SKIP("device could not import split runs");
+    }
+    const u32 expected[] = {200, 201, 202, 103, 104, 105, 0xCDCDCDCDu};
+    for (u32 i = 0; i < 7; ++i) {
+        INFO("word " << i);
+        REQUIRE(WordAt(second, 0x1000 + i * 4) == expected[i]);
+        REQUIRE(WordAt(second, 0x3000 + i * 4) == expected[i]);
+    }
+    REQUIRE(WordAt(second, 0x0FFC) == 0xCDCDCDCDu);
+    REQUIRE(WordAt(second, 0x2000) == 0xCDCDCDCDu);
+    REQUIRE(WordAt(first, 0x1000) == 0xCDCDCDCDu);
+    CHECK(context.Stats().shadow_creates == (enabled ? 1 : 0));
+
+    const u32 guest_word = 0x12345678;
+    memory.CpuWrite(target + 4 * 4, &guest_word, sizeof(guest_word));
+    list.clear();
+    Dispatch(list, PROGRAM, target, 4096, 2);
+    Dispatch(list, PROGRAM_2, target + 16 * 4, 4096, 3);
+    run(std::move(list));
+    REQUIRE(WordAt(second, 0x1000) == 100);
+    REQUIRE(WordAt(second, 0x1008) == 202);
+    REQUIRE(WordAt(second, 0x1010) == guest_word);
+    REQUIRE(WordAt(second, 0x1040) == 200);
+    CHECK(context.Stats().shadow_creates == (enabled ? 3 : 0));
+
+    list.clear();
+    Dispatch(list, PROGRAM, target, 4096, 3);
+    BindCompute2(list, PROGRAM_COPY, target, POOL_VA + 0x4000, 4096);
+    Push(list, VC::Op::Dispatch, VC::DispatchPayload{.x = 3, .y = 1, .z = 1});
+    run(std::move(list));
+    for (u32 i = 0; i < 3; ++i) {
+        INFO("copied word " << i);
+        REQUIRE(WordAt(second, 0x1000 + i * 4) == 100 + i);
+        REQUIRE(WordAt(first, 0x4000 + i * 4) == 101 + i);
+    }
+
+    const u64 creates = context.Stats().shadow_creates;
+    list.clear();
+    Dispatch(list, PROGRAM, POOL_VA + RUN - 256, 4096, 66);
+    run(std::move(list));
+    REQUIRE(WordAt(first, RUN - 256) == 100);
+    REQUIRE(WordAt(first, RUN - 4) == 163);
+    REQUIRE(WordAt(second, 0) == 164);
+    REQUIRE(WordAt(second, 4) == 165);
+    CHECK(context.Stats().shadow_creates == creates);
+    REQUIRE(context.Stats().ops_failed == 0);
+    REQUIRE(context.Stats().ops_unsupported == 0);
+}
+
+TEST_CASE("NVN storage shadow: the write-back keeps words another view of the memory wrote",
+          "[nvn][compute]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    const bool storage_vram = GENERATE(false, true);
+    INFO("storage_vram " << storage_vram);
+    constexpr u64 RUN = 64_KiB;
+    constexpr u64 ALIAS_VA = POOL_VA + 0x1000'0000;
+    constexpr u64 TARGET = RUN + 0x1000;
+    FakeMemory memory;
+    u8* first = memory.Add(POOL_VA, RUN, 64_KiB);
+    u8* second = memory.Add(POOL_VA + RUN, RUN, 64_KiB);
+    std::memset(first, 0xCD, RUN);
+    std::memset(second, 0xCD, RUN);
+    memory.Alias(ALIAS_VA, second, RUN);
+    const u32 fresh = 0x12345678;
+    std::memcpy(second + 0x8000, &fresh, sizeof(fresh));
+    Vulkan::Nvn::Context context(
+        *vulkan->device, vulkan->submit_mutex, nullptr,
+        {.early_submit = false, .try_storage_vram = storage_vram, .refused_shadow = true});
+    context.SetGuestMemory(&memory);
+    context.CreatePool(
+        {.serial = 1, .guest_address = POOL_VA, .size = 2 * RUN, .flags = POOL_CPU_CACHED});
+    context.CreatePool(
+        {.serial = 2, .guest_address = ALIAS_VA, .size = RUN, .flags = POOL_CPU_CACHED});
+    context.CreateProgram(
+        MakeProgram(PROGRAM, FillProgramBase(0x20, 100), {.uniform = 1, .storage = 1}));
+    std::vector<u64> list;
+    Dispatch(list, PROGRAM, POOL_VA + TARGET, 4096, 6);
+    Push(list, VC::Op::CopyBufferToBuffer,
+         VC::CopyBufferToBufferPayload{
+             .src = ALIAS_VA + 0x8000, .dst = ALIAS_VA + 0x1000 + 20 * 4, .size = 4});
+    PushEnd(list);
+    context.Submit(MakeSubmission(1, std::move(list), {1, 2, PROGRAM}));
+    REQUIRE(context.Wait(1, 20s));
+    const Vulkan::Nvn::ContextStats stats = context.Stats();
+    if (stats.pools_split_imported == 0 || stats.pools_imported == 0) {
+        SKIP("device could not import both views");
+    }
+    REQUIRE(stats.ops_failed == 0);
+    REQUIRE(stats.ops_unsupported == 0);
+    REQUIRE(stats.shadow_creates == 1);
+    for (u32 i = 0; i < 6; ++i) {
+        INFO("word " << i);
+        REQUIRE(WordAt(second, 0x1000 + i * 4) == 100 + i);
+    }
+    REQUIRE(WordAt(second, 0x1000 + 6 * 4) == 0xCDCDCDCDu);
+    REQUIRE(WordAt(second, 0x1000 + 20 * 4) == fresh);
+}
+
 TEST_CASE("NVN pool mirror: a written range stays in VRAM across submissions",
           "[nvn][compute]") {
     auto vulkan = MakeHeadlessVulkan();
@@ -3143,6 +3297,95 @@ TEST_CASE("NVN render conditions: predicates computed ahead keep the pass open a
     }
 }
 
+TEST_CASE("NVN render conditions: more conditions than one batch stay exact", "[nvn][compute]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    if (!vulkan->device->IsExtConditionalRendering()) {
+        SKIP("VK_EXT_conditional_rendering is not available");
+    }
+    constexpr u32 COUNT = 700;
+    constexpr u64 POOL_BYTES = 512_KiB;
+    constexpr u64 PAIRS = 0x8000;
+    constexpr u64 STORES = 0x10000;
+    for (const bool import : {true, false}) {
+        for (const bool early : {false, true}) {
+            INFO("host import " << import << " early submit " << early);
+            FakeMemory memory;
+            u8* data = memory.Add(POOL_VA, POOL_BYTES);
+            std::memset(data, 0xCD, POOL_BYTES);
+            memory.Add(TEXTURE_POOL_VA, 1_MiB);
+            Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr,
+                                         {.allow_host_import = import, .early_submit = early});
+            context.SetGuestMemory(&memory);
+            context.CreatePool({.serial = 1, .guest_address = POOL_VA, .size = POOL_BYTES,
+                                .flags = POOL_CPU_CACHED});
+            context.CreatePool({.serial = 2, .guest_address = TEXTURE_POOL_VA, .size = 1_MiB,
+                                .flags = 1});
+            VC::TextureDesc target{};
+            target.target = 1;
+            target.format = 0x25;
+            target.width = 16;
+            target.height = 16;
+            target.depth = 1;
+            target.levels = 1;
+            target.serial = 10;
+            target.pool_serial = 2;
+            target.pool_offset = 0;
+            context.CreateTexture(target);
+            const auto store = StoreProgram(0, 0x1337);
+            context.CreateProgram(MakeVertexProgram(VERTEX_PROGRAM, store));
+
+            const auto passes = [](u32 index) { return index % 3 != 0; };
+            for (u32 index = 0; index < COUNT; ++index) {
+                const u64 report[4]{index, u64{index} << 40, passes(index) ? index + 1 : index,
+                                    u64{index} << 41};
+                std::memcpy(data + PAIRS + index * 0x20, report, sizeof(report));
+            }
+
+            std::vector<u64> list;
+            const VC::RenderTargetRef color{.texture = {.serial = 10, .level = 0, .layer = 0}};
+            Push(list, VC::Op::SetRenderTargets, VC::SetRenderTargetsPayload{1, 0},
+                 {reinterpret_cast<const u8*>(&color), sizeof(color)});
+            Push(list, VC::Op::SetRasterizerDiscard, VC::EnablePayload{.enable = 1});
+            Push(list, VC::Op::BindProgram,
+                 VC::BindProgramPayload{.program_serial = VERTEX_PROGRAM, .stages = 1u << 0});
+            for (u32 index = 0; index < COUNT; ++index) {
+                Push(list, VC::Op::SetRenderCondition,
+                     VC::SetRenderConditionPayload{
+                         .kind = 0, .mode = 1, .address = POOL_VA + PAIRS + index * 0x20});
+                const VC::BufferRange range{POOL_VA + STORES + index * 0x100, 16};
+                Push(list, VC::Op::BindStorageBuffers,
+                     VC::BindBuffersPayload{.stage = 0, .first = 0, .count = 1},
+                     {reinterpret_cast<const u8*>(&range), sizeof(range)});
+                Push(list, VC::Op::Draw,
+                     VC::DrawPayload{.mode = 4, .first = 0, .count = 3, .instance_count = 1});
+                Push(list, VC::Op::SetRenderCondition, VC::SetRenderConditionPayload{.kind = 1});
+            }
+            PushEnd(list);
+            context.Submit(MakeSubmission(1, std::move(list), {VERTEX_PROGRAM, 10, 1, 2}));
+            REQUIRE(context.Wait(1, 60s));
+
+            const Vulkan::Nvn::ContextStats stats = context.Stats();
+            REQUIRE(stats.ops_failed == 0);
+            REQUIRE(stats.ops_unsupported == 0);
+            for (u32 index = 0; index < COUNT; ++index) {
+                INFO("condition " << index);
+                REQUIRE(WordAt(data, STORES + index * 0x100) ==
+                        (passes(index) ? 0x1337u : 0xCDCDCDCDu));
+            }
+            CHECK(stats.draw_records == COUNT);
+            CHECK(stats.render_condition_batches >= 3);
+            if (!early) {
+                CHECK(stats.render_condition_batches == 3);
+                CHECK(stats.render_conditions_gpu == COUNT);
+                CHECK(stats.render_conditions_unused == 0);
+            }
+        }
+    }
+}
+
 TEST_CASE("NVN draw: without render targets a draw rasterizes over NVN's no-target surface clip",
           "[nvn][compute]") {
     auto vulkan = MakeHeadlessVulkan();
@@ -4123,6 +4366,49 @@ TEST_CASE("NVN draw: pipeline reuse preserves changed vertex offsets", "[nvn][co
     REQUIRE(rig.context.Stats().ops_failed == 0);
 }
 
+TEST_CASE("NVN draw: an input the game does not supply reads zero and one", "[nvn][compute]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true, .nvn_pipeline_library = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    constexpr u64 PROGRAM_MISSING = 127;
+    constexpr u32 F32_HALF = 0x3f000000;
+    constexpr u32 F32_THREE = 0x40400000;
+    constexpr std::array<u32, 3> FOUR_WORDS{0x2e, 0x2f, 0x30};
+    const std::array<Inst, 6> program{{AldAttribute(0, 0x80), AldAttribute(1, 0x90),
+                                       AldAttribute(2, 0x98), AldAttribute(3, 0x9c),
+                                       AstPositionWord, Exit}};
+    for (const u32 format : FOUR_WORDS) {
+        for (const bool supplied_first : {true, false}) {
+            VertexMirrorRig rig(*vulkan, false, false);
+            rig.context.CreateProgram(MakeVertexProgram(PROGRAM_MISSING, program));
+            for (u32 vertex = 0; vertex < 2; ++vertex) {
+                rig.SetVertex(vertex * 5, vertex == 0 ? F32_HALF : F32_THREE);
+                rig.SetVertex(vertex * 5 + 4, F32_FIVE);
+            }
+            const auto draw = [&](bool supplied) {
+                return rig.Draw(PROGRAM_MISSING, 2, 1, [&](std::vector<u64>& list) {
+                    const std::array<u32, 2> attributes{NVN_FORMAT_R32F,
+                                                        supplied ? format | (4u << 8) : 0u};
+                    Push(list, VC::Op::BindVertexAttribs,
+                         VC::BindVertexAttribsPayload{.first = 0, .count = 2},
+                         {reinterpret_cast<const u8*>(attributes.data()), sizeof(attributes)});
+                    const VC::VertexStreamState stream{.stride = 20, .divisor = 0};
+                    Push(list, VC::Op::BindVertexStreams,
+                         VC::BindVertexStreamsPayload{.first = 0, .count = 1},
+                         {reinterpret_cast<const u8*>(&stream), sizeof(stream)});
+                    VertexMirrorRig::BindVertexBuffer(list, 0);
+                });
+            };
+            INFO("format " << format << " supplied first " << supplied_first);
+            for (const bool supplied : {supplied_first, !supplied_first, supplied_first}) {
+                CHECK(draw(supplied) == (supplied ? 2 : 1));
+            }
+            CHECK(rig.context.Stats().ops_failed == 0);
+        }
+    }
+}
+
 TEST_CASE("NVN draw: back-face culling keeps the same triangles for both window origins",
           "[nvn][compute]") {
     auto vulkan = MakeHeadlessVulkan();
@@ -4644,6 +4930,44 @@ TEST_CASE("NVN vertex coverage: TRY_VTXCOV_BIGPOOL mirrors a pool over the stora
     CHECK(stats.ops_failed == 0);
     rig.CpuSetVertex(4, F32_ONE_64TH);
     REQUIRE(rig.Draw(PROGRAM_ATTRIBUTE, 3, 1, binds) == 3);
+    REQUIRE(rig.context.Stats().ops_failed == 0);
+}
+
+TEST_CASE("NVN storage VRAM: indirect arguments in a copy shadow are not read from the pool's "
+          "read-only mirror",
+          "[nvn][compute][mirror]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    VertexMirrorRig rig(*vulkan, true, false, Vulkan::Nvn::VTXCOV_BIGPOOL, 32_KiB);
+    rig.context.CreateProgram(
+        MakeProgram(PROGRAM, FillProgramBase(0x20, 100), {.uniform = 1, .storage = 1}));
+    rig.context.CreateProgram(
+        MakeProgram(PROGRAM_ARGS, FillProgramBase(0x20, 1), {.uniform = 1, .storage = 1}));
+    for (u32 i = 0; i < 3; ++i) {
+        rig.SetVertex(i, F32_ONE_64TH);
+    }
+    if (!rig.WarmUp(PROGRAM_ATTRIBUTE, 3, 1, 3,
+                    [](std::vector<u64>& list) { VertexMirrorRig::BindVertices(list); })) {
+        SKIP("pool mirrors are unavailable on this device (no host import / write tracking)");
+    }
+    constexpr u64 ARGS = 0x1000;
+    constexpr u64 TARGET = 0x2000;
+    std::vector<u64> list;
+    Dispatch(list, PROGRAM_ARGS, VERTEX_POOL_VA + ARGS, 4096, 3);
+    BindCompute(list, PROGRAM, VERTEX_POOL_VA + TARGET, 4096);
+    Push(list, VC::Op::Dispatch, VC::DispatchPayload{.indirect = VERTEX_POOL_VA + ARGS});
+    PushEnd(list);
+    ++rig.seq;
+    rig.context.Submit(MakeSubmission(rig.seq, std::move(list), {PROGRAM, PROGRAM_ARGS, 1, 2}));
+    REQUIRE(rig.context.Wait(rig.seq, 60s));
+    for (u32 i = 0; i < 3; ++i) {
+        INFO("argument " << i);
+        REQUIRE(WordAt(rig.vertex, ARGS + i * 4) == 1 + i);
+    }
+    REQUIRE(WordAt(rig.vertex, TARGET) == 100);
+    REQUIRE(WordAt(rig.vertex, TARGET + 4) == 0);
     REQUIRE(rig.context.Stats().ops_failed == 0);
 }
 

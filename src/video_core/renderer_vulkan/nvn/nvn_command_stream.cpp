@@ -3,6 +3,7 @@
 
 #include "video_core/renderer_vulkan/nvn/nvn_command_stream.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include "common/logging.h"
 #include "common/progress_counter.h"
 #include "common/thread.h"
+#include "video_core/renderer_vulkan/nvn/nvn_debug.h"
 
 namespace Vulkan::Nvn {
 
@@ -195,6 +197,14 @@ struct CommandStream::Impl {
 
     static void VKAPI_CALL CopyBuffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, u32 count,
                                       const VkBufferCopy* regions) {
+        constexpr u32 limit = static_cast<u32>(MAX_DATA / sizeof(VkBufferCopy));
+        if (count > limit) {
+            for (u32 first = 0; first < count; first += limit) {
+                Array<&DispatchTable::vkCmdCopyBuffer>((std::min)(limit, count - first),
+                                                       regions + first, cmd, src, dst);
+            }
+            return;
+        }
         Array<&DispatchTable::vkCmdCopyBuffer>(count, regions, cmd, src, dst);
     }
 

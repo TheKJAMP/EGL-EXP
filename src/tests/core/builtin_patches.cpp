@@ -37,6 +37,10 @@ constexpr FileSys::PatchManager::BuildID OcarinaBuildId{
     0xE0, 0xF3, 0xCC, 0xFA, 0xF5, 0x00, 0x65, 0xAE, 0x4E, 0xA0,
     0x1E, 0xB5, 0xAE, 0xB1, 0x3B, 0x1A, 0x45, 0xDA, 0x33, 0x48,
 };
+constexpr FileSys::PatchManager::BuildID Ocarina113BuildId{
+    0xB2, 0x88, 0x17, 0x98, 0x7A, 0xEB, 0xB3, 0x0D, 0xD7, 0x4F,
+    0x48, 0xB5, 0x86, 0x8D, 0x08, 0x47, 0x71, 0xB9, 0xFC, 0xFA,
+};
 constexpr size_t PatchOffset = sizeof(Loader::NSOHeader) + 0x805BD0;
 constexpr u32 TbzInstruction = 0x360041E8;
 constexpr u32 BranchInstruction = 0x1400020F;
@@ -190,22 +194,18 @@ TEST_CASE("Built-in Max Resolution patch defers to a user mod at the same offset
 namespace {
 
 constexpr std::string_view RealTime = "Real-time speed (built-in)";
-constexpr std::array<std::pair<size_t, u32>, 4> RealTimeOriginals{{
-    {0x3C461E0, 0x00000000},
-    {0x3C461E4, 0x00000000},
-    {0x3C461E8, 0x00000000},
-    {0x6E6CC4, 0x1E201828},
-}};
+constexpr size_t RealTimeHook = 0x6E6CC4;
+constexpr size_t RealTimeHook113 = 0x6A4038;
+constexpr u32 RealTimeOriginal = 0x1E201828;
 
-std::vector<u8> MakeRealTimeMain() {
+std::vector<u8> MakeRealTimeMain(const FileSys::PatchManager::BuildID& build_id, size_t hook) {
     std::vector<u8> nso(sizeof(Loader::NSOHeader) + 0x3C47000);
     Loader::NSOHeader header{};
     header.magic = Common::MakeMagic('N', 'S', 'O', '0');
-    header.build_id = OcarinaBuildId;
+    header.build_id = build_id;
     std::memcpy(nso.data(), &header, sizeof(header));
-    for (const auto& [offset, word] : RealTimeOriginals) {
-        std::memcpy(nso.data() + sizeof(Loader::NSOHeader) + offset, &word, sizeof(word));
-    }
+    std::memcpy(nso.data() + sizeof(Loader::NSOHeader) + hook, &RealTimeOriginal,
+                sizeof(RealTimeOriginal));
     return nso;
 }
 
@@ -219,7 +219,7 @@ u32 ModuleWord(const std::vector<u8>& nso, size_t offset) {
 
 TEST_CASE("Built-in real-time patch applies all of its words or none", "[patch_manager]") {
     PatchManagerTestContext context;
-    auto nso = MakeRealTimeMain();
+    auto nso = MakeRealTimeMain(OcarinaBuildId, RealTimeHook);
 
     SECTION("All words apply, on by default") {
         const auto patched = context.Manager().PatchNSO(nso, "main");
@@ -227,6 +227,38 @@ TEST_CASE("Built-in real-time patch applies all of its words or none", "[patch_m
         REQUIRE(ModuleWord(patched, 0x3C461E4) == 0x1CFFFFE8);
         REQUIRE(ModuleWord(patched, 0x3C461E8) == 0x172A82B8);
         REQUIRE(ModuleWord(patched, 0x6E6CC4) == 0x14D57D48);
+        REQUIRE(ModuleWord(patched, RealTimeHook113) == 0x00000000);
+    }
+
+    SECTION("Version 1.1.3 has its own words") {
+        nso = MakeRealTimeMain(Ocarina113BuildId, RealTimeHook113);
+        const auto patched = context.Manager().PatchNSO(nso, "main");
+        REQUIRE(ModuleWord(patched, 0x3C276C0) == 0x3F800000);
+        REQUIRE(ModuleWord(patched, 0x3C276C4) == 0x1CFFFFE8);
+        REQUIRE(ModuleWord(patched, 0x3C276C8) == 0x1E210908);
+        REQUIRE(ModuleWord(patched, 0x3C276CC) == 0x1E222842);
+        REQUIRE(ModuleWord(patched, 0x3C276D0) == 0x1E221908);
+        REQUIRE(ModuleWord(patched, 0x3C276D4) == 0x1729F25A);
+        REQUIRE(ModuleWord(patched, 0x6A4038) == 0x14D60DA3);
+        REQUIRE(ModuleWord(patched, RealTimeHook) == 0x00000000);
+        REQUIRE(ModuleWord(patched, 0x3C461E0) == 0x00000000);
+    }
+
+    SECTION("Version 1.1.3 with a changed word is left alone") {
+        nso = MakeRealTimeMain(Ocarina113BuildId, RealTimeHook113);
+        const u32 other = 0xD503201F;
+        std::memcpy(nso.data() + sizeof(Loader::NSOHeader) + 0x3C276D4, &other, sizeof(other));
+        const auto patched = context.Manager().PatchNSO(nso, "main");
+        REQUIRE(ModuleWord(patched, 0x3C276C0) == 0x00000000);
+        REQUIRE(ModuleWord(patched, 0x6A4038) == RealTimeOriginal);
+    }
+
+    SECTION("An unknown version is left alone") {
+        auto unknown = Ocarina113BuildId;
+        unknown[0] ^= 1;
+        nso = MakeRealTimeMain(unknown, RealTimeHook113);
+        const auto patched = context.Manager().PatchNSO(nso, "main");
+        REQUIRE(ModuleWord(patched, 0x6A4038) == RealTimeOriginal);
     }
 
     SECTION("One changed word leaves the hook out") {

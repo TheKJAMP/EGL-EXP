@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -27,11 +28,14 @@
 
 #include "common/cityhash.h"
 #include "common/diag_request.h"
+#include "common/frame_stats.h"
 #include "common/thread.h"
 #include "common/thread_worker.h"
 #include "shader_recompiler/backend/bindings.h"
 #include "video_core/native_tensor_programs.h"
 #include "video_core/pipeline_cache_files.h"
+#include "video_core/renderer_vulkan/nvn/nvn_compile_claims.h"
+#include "video_core/renderer_vulkan/nvn/nvn_input_use.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_cache.h"
 #include "video_core/renderer_vulkan/nvn/nvn_discovery_writer.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_disk.h"
@@ -181,6 +185,8 @@ struct LoweredEntry {
 struct StageArtifact {
     std::shared_ptr<const Disk::ShaderRecord> record;
     std::shared_ptr<const std::vector<u32>> constants;
+    u32 types_read{~0U};
+    InputUse input_use;
 };
 
 struct PendingKey {
@@ -326,7 +332,8 @@ struct PipelineCache::Impl {
                                                   std::optional<u64> prefetch_skip = {});
     std::shared_ptr<ComputePipeline> GetCompute(const ComputeRequest& request, bool* not_ready,
                                                 const std::function<void(u64)>& look_ahead = {},
-                                                std::optional<u64> prefetch_skip = {});
+                                                std::optional<u64> prefetch_skip = {},
+                                                bool movie = false);
     VkRenderPass GetRenderPass(const RenderPassKey& key, bool read_only_depth = false,
                                u16 clear_mask = 0);
     void Flush();
@@ -382,7 +389,8 @@ struct PipelineCache::Impl {
         const std::array<const StageArtifact*, GRAPHICS_STAGE_COUNT>& stages,
         const std::shared_ptr<ShaderSet>& gpl_set = {}, Assembly mode = Assembly::Live);
     std::shared_ptr<ComputePipeline> AssembleCompute(const StageArtifact& stage,
-                                                     const VC::ComputeDriverLayout& layout);
+                                                     const VC::ComputeDriverLayout& layout,
+                                                     bool wait_for_other = true);
     void FillStages(PipelineBase& pipeline, std::span<const StageArtifact* const> stages);
 
     struct SharedModule {
@@ -395,6 +403,9 @@ struct PipelineCache::Impl {
         std::once_flag created;
         std::array<std::shared_ptr<SharedModule>, GRAPHICS_STAGE_COUNT> modules;
         std::shared_ptr<const SharedPipelineLayout> layout;
+        std::vector<TranslationState> states;
+        [[nodiscard]] TranslationReads Reads() const;
+        [[nodiscard]] bool StateMatches(const TranslationState& current) const;
         [[nodiscard]] bool QueriesMatch(const TextureOracle& oracle) const;
     };
     struct TranslationKey {
@@ -405,7 +416,6 @@ struct PipelineCache::Impl {
         void Finalize() {
             u64 h =
                 Common::CityHash64(reinterpret_cast<const char*>(hashes.data()), sizeof(hashes));
-            h = Common::CityHash64WithSeed(reinterpret_cast<const char*>(&state), sizeof(state), h);
             if (try_switch_hash != 0) {
                 h = Common::CityHash64WithSeed(reinterpret_cast<const char*>(&try_switch_hash),
                                                sizeof(try_switch_hash), h);
@@ -421,7 +431,12 @@ struct PipelineCache::Impl {
     struct TranslationKeyEqual {
         bool operator()(const TranslationKey& a, const TranslationKey& b) const noexcept {
             return a.hash == b.hash && a.hashes == b.hashes &&
-                   a.try_switch_hash == b.try_switch_hash &&
+                   a.try_switch_hash == b.try_switch_hash;
+        }
+    };
+    struct TranslationFlightEqual {
+        bool operator()(const TranslationKey& a, const TranslationKey& b) const noexcept {
+            return TranslationKeyEqual{}(a, b) &&
                    std::memcmp(&a.state, &b.state, sizeof(TranslationState)) == 0;
         }
     };
@@ -435,6 +450,7 @@ struct PipelineCache::Impl {
         const TranslationKey& key, const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& artifacts);
     std::shared_ptr<ShaderSet> FindShaderSet(const TranslationKey& key,
                                              const TextureOracle& oracle);
+    void NoteShaderSetMiss(const TranslationKey& key);
     std::shared_ptr<ShaderSet> AddShaderSet(const TranslationKey& key, TranslateOutput translated);
     std::shared_ptr<ShaderSet> FindShaderSetOf(
         const TranslationKey& key, const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& stages);
@@ -468,8 +484,13 @@ struct PipelineCache::Impl {
     void DeferOptimize(std::shared_ptr<GraphicsPipeline> pipeline, std::shared_ptr<ShaderSet> set,
                        const GraphicsFixedState& state, const RenderPassKey& targets);
     void ObserveProgram(const GraphicsRequest& request);
+    [[nodiscard]] bool WarmupMustYield() const;
+    void WarmCompute(const ProgramWarmup::ComputeWork& work);
+    [[nodiscard]] bool MayWarmPrograms() const;
+    [[nodiscard]] bool WarmComputePromptly(const StageProgram& program,
+                                           const std::shared_ptr<const void>& owner);
     void QueueProgramWarmup();
-    void WarmProgram(const ProgramWarmup::Work& work);
+    void WarmProgram(const ProgramWarmup::Work& work, bool may_correct = true);
     void NoteGraphicsUsed(GraphicsPipeline& pipeline);
     void OnPresent();
     void PrepareProgram(const std::array<StageProgram, STAGE_COUNT>& stages,
@@ -559,6 +580,9 @@ struct PipelineCache::Impl {
     void BuildObserved(const Key& key, const Discovery::Inputs& observation);
     std::condition_variable_any portable_cv;
     size_t portable_pending{};
+    void NoteLoadedPrograms(std::span<const StageProgram> stages);
+    std::vector<u64> loaded_programs;
+    std::atomic<bool> loaded_recipes_done{};
     Discovery::RotatingWriter discovery_primary;
     Discovery::RotatingWriter discovery_appender{Discovery::MAX_RECORDS / 2,
                                                 Discovery::MAX_FILE_BYTES / 2};
@@ -607,6 +631,7 @@ struct PipelineCache::Impl {
     u64 try_generation_at_init{};
     Shader::Profile profile;
     VertexInputMode vertex_input_mode{VertexInputMode::Static};
+    bool feed_missing_inputs{};
     DynamicStateCaps dynamic_caps{};
     bool must_emulate_scaled_formats{};
     VideoCommon::NativeTensorLowering tensor_lowering{VideoCommon::NativeTensorLowering::None};
@@ -653,7 +678,8 @@ struct PipelineCache::Impl {
     struct Lowering {
         std::once_flag once;
         LoweredEntry result;
-        std::shared_ptr<const CachedStage> emitted;
+        static constexpr size_t MAX_EMITTED = 4;
+        std::vector<std::shared_ptr<const CachedStage>> emitted;
     };
     std::unordered_map<u64, std::shared_ptr<Lowering>> lowered;
     size_t preparation_stages{};
@@ -718,6 +744,11 @@ struct PipelineCache::Impl {
     std::unordered_set<ComputeKey, ComputeKeyHash> logged_rejected_compute;
     std::vector<std::pair<u64, std::string>> logged_fallbacks;
     std::unique_ptr<Common::ThreadWorker> async_workers;
+    std::unique_ptr<Common::ThreadWorker> async_helpers;
+    std::unique_ptr<Common::ThreadWorker> movie_workers;
+    std::atomic<u64> movie_outstanding{};
+    void HelpAsyncBacklog();
+    void QueueMovie(const std::shared_ptr<PendingKey>& key, PendingKey::Build build);
     std::mutex async_mutex;
     std::condition_variable async_cv;
     u64 async_outstanding{};
@@ -730,7 +761,7 @@ struct PipelineCache::Impl {
                        TranslationKeyEqual>
         translations;
     std::unordered_map<TranslationKey, std::shared_ptr<TranslationFlight>, TranslationKeyHash,
-                       TranslationKeyEqual>
+                       TranslationFlightEqual>
         translation_flights;
     std::atomic<u64> stat_prefetch_queued{};
     std::atomic<u64> stat_prefetch_used{};
@@ -739,10 +770,16 @@ struct PipelineCache::Impl {
     std::atomic<u64> stat_gpl_cached_links{};
     std::atomic<u64> stat_gpl_reused{};
     std::atomic<u64> stat_stages_reused{};
+    std::atomic<u64> stat_sets_other_state{};
+    std::atomic<u64> stat_set_misses_new{};
+    std::atomic<u64> stat_set_misses_state{};
+    std::atomic<u64> stat_set_misses_textures{};
+    std::array<u64, 5> reported_sets{};
     std::atomic<u64> stat_gpl_modules_reused{};
     std::atomic<u64> stat_gpl_whole{};
     std::atomic<u64> stat_gpl_optimized{};
     std::atomic<u64> stat_gpl_warmed{};
+    std::atomic<u64> stat_compute_warmed{};
     std::atomic<u64> stat_gpl_optimize_failed{};
     std::atomic<u64> stat_gpl_optimize_ns{};
     std::atomic<u64> stat_gpl_optimize_slow{};
@@ -756,12 +793,28 @@ struct PipelineCache::Impl {
     std::atomic<u64> present_counter{1};
     std::mutex gpl_mutex;
     std::condition_variable gpl_cv;
+    std::mutex warmup_mutex;
     ProgramWarmup program_warmup;
-    bool warming_program{};
+    ProgramWarmup::Inbox warmup_inbox;
+    std::atomic<bool> warmup_ready{};
+    ProgramWarmup::Activity warmup_activity;
+    size_t warming_programs{};
     u64 gpl_outstanding{};
     std::unordered_map<const GraphicsPipeline*, DeferredOptimize> deferred_optimizes;
     std::unique_ptr<Common::ThreadWorker> part_workers;
     std::unique_ptr<Common::ThreadWorker> optimize_workers;
+    std::unique_ptr<Common::ThreadWorker> warm_workers;
+    using ComputeClaims =
+        CompileClaims<Disk::ContentId, Disk::ContentIdHash, Common::RaisableThread>;
+    ComputeClaims compute_claims;
+    std::atomic<u64> stat_compute_joined{};
+    std::atomic<u64> stat_compute_joined_ns{};
+    bool warmups_paused{};
+    std::unordered_set<u64> prompt_seen;
+    size_t prompt_running{};
+    size_t prompt_threads{};
+    std::unique_ptr<Common::ThreadWorker> prompt_workers;
+    size_t warm_worker_limit{};
     std::unique_ptr<Common::ThreadWorker> prepare_workers;
 
     std::jthread loader;

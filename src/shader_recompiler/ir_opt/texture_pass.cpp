@@ -509,6 +509,11 @@ static inline TextureType ReadTextureTypeCached(Environment& env, const ConstBuf
     if (cbuf.handle_program != ~0U) return TextureType::Color2D;
     return env.ReadTextureType(GetTextureHandleCached(env, cbuf));
 }
+static inline bool IsTextureTypeCached(Environment& env, const ConstBufferAddr& cbuf,
+                                       TextureType type) {
+    if (cbuf.handle_program != ~0U) return type == TextureType::Color2D;
+    return env.IsTextureType(GetTextureHandleCached(env, cbuf), type);
+}
 static inline TexturePixelFormat ReadTexturePixelFormatCached(Environment& env,
                                                                 const ConstBufferAddr& cbuf) {
     if (cbuf.handle_program != ~0U) return TexturePixelFormat::A8B8G8R8_UNORM;
@@ -1840,7 +1845,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             }
             is_rect_sample =
                 (!host_info.runtime_rectangle_sampling || program.stage == Stage::Compute) &&
-                !cbuf.bindless && ReadTextureTypeCached(env, cbuf) == TextureType::Color2DRect;
+                !cbuf.bindless && IsTextureTypeCached(env, cbuf, TextureType::Color2DRect);
             break;
         case IR::Opcode::ImageFetch:
             if (flags.type == TextureType::Color2D || flags.type == TextureType::Color2DRect ||
@@ -1852,7 +1857,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             if (flags.type != TextureType::Color1D) {
                 break;
             }
-            if (!cbuf.bindless && ReadTextureTypeCached(env, cbuf) == TextureType::Buffer) {
+            if (!cbuf.bindless && IsTextureTypeCached(env, cbuf, TextureType::Buffer)) {
                 flags.type.Assign(TextureType::Buffer);
             }
             break;

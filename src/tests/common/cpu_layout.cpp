@@ -3,11 +3,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/cpu_layout.h"
+#include "common/thread.h"
 
 namespace {
 constexpr u64 Allowed = 0xffffffff;
@@ -92,3 +98,22 @@ TEST_CASE("CPU layout rejects incomplete overlapping and cross-domain physical c
     cores.erase(cores.begin() + 1);
     CHECK_FALSE(Common::MakeCpuThreadLayout(Allowed, Caches, cores));
 }
+
+#ifdef _WIN32
+TEST_CASE("Replay core: other threads are kept off it while it is reserved", "[common]") {
+    const auto defaults = [] {
+        ULONG count = 0;
+        GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &count);
+        return count;
+    };
+    if (defaults() != 0) {
+        SKIP("the process already has default CPU sets");
+    }
+    if (!Common::ReserveReplayCore(true)) {
+        SKIP("no core can be reserved on this processor");
+    }
+    CHECK(defaults() != 0);
+    CHECK(Common::ReserveReplayCore(false));
+    CHECK(defaults() == 0);
+}
+#endif

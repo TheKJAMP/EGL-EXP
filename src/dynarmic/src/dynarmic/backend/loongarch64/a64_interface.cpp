@@ -130,6 +130,10 @@ struct Jit::Impl final {
 
     void ClearExclusiveState() {}
 
+    bool DropPredictedReturn() {
+        return false;
+    }
+
     bool IsExecuting() const {
         return false;
     }
@@ -255,6 +259,10 @@ void Jit::SetPstate(u32 value) {
 
 void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
+}
+
+bool Jit::DropPredictedReturn() {
+    return impl->DropPredictedReturn();
 }
 
 bool Jit::IsExecuting() const {

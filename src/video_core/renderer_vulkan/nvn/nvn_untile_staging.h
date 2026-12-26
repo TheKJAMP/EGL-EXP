@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 #include <span>
+#include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 
@@ -42,6 +44,77 @@ struct UntileFlightBudget {
         }
         return true;
     }
+};
+
+struct SparseStagingBudget {
+    static constexpr u64 Limit = u64{128} << 20;
+
+    u64 held{};
+
+    bool Hold(u64 bytes) {
+        if (bytes > Limit - held) {
+            return false;
+        }
+        held += bytes;
+        return true;
+    }
+};
+
+template <typename Buffer>
+class LargeStagingCache {
+public:
+    static constexpr u64 Limit = u64{256} << 20;
+    static constexpr u64 MaxBuffer = u64{128} << 20;
+    static constexpr u64 MaxWaste = 4;
+
+    Buffer Take(u64 size) {
+        auto best = entries.end();
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->size >= size && it->size / MaxWaste <= size &&
+                (best == entries.end() || it->size < best->size)) {
+                best = it;
+            }
+        }
+        if (best == entries.end()) {
+            return {};
+        }
+        Buffer buffer = std::move(best->buffer);
+        held -= best->size;
+        entries.erase(best);
+        return buffer;
+    }
+
+    void Put(Buffer buffer, u64 size, std::vector<Buffer>& evicted) {
+        if (size > MaxBuffer) {
+            evicted.push_back(std::move(buffer));
+            return;
+        }
+        while (held + size > Limit) {
+            held -= entries.front().size;
+            evicted.push_back(std::move(entries.front().buffer));
+            entries.erase(entries.begin());
+        }
+        entries.push_back({std::move(buffer), size});
+        held += size;
+    }
+
+    void Clear() {
+        entries.clear();
+        held = 0;
+    }
+
+    [[nodiscard]] u64 Held() const {
+        return held;
+    }
+
+private:
+    struct Entry {
+        Buffer buffer;
+        u64 size{};
+    };
+
+    std::vector<Entry> entries;
+    u64 held{};
 };
 
 struct UntileGuestSpan {

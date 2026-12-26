@@ -110,6 +110,10 @@ std::string DescribeTag(const Tag& tag) {
                           : tag.hash_a == SUB_COUNTERS    ? " counters"
                           : tag.hash_a == SUB_ALIAS_COPY  ? " alias-copy"
                           : tag.hash_a == SUB_ALIAS_BYTES ? " alias-bytes"
+                          : tag.hash_a == SUB_UPSCALE_MOTION ? " upscale-motion"
+                          : tag.hash_a == SUB_UPSCALE_INPUT  ? " upscale-input"
+                          : tag.hash_a == SUB_UPSCALE_RUN    ? " upscale-run"
+                          : tag.hash_a == SUB_UPSCALE_OUTPUT ? " upscale-output"
                                                           : "";
         text += fmt::format("{} fmt={} {}x{} n={}", sub, FormatName(tag.format), tag.width,
                             tag.height, tag.count);

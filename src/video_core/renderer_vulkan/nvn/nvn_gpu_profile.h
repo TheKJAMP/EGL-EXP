@@ -44,6 +44,10 @@ inline constexpr u64 SUB_READBACK = 7;
 inline constexpr u64 SUB_COUNTERS = 8;
 inline constexpr u64 SUB_ALIAS_COPY = 9;
 inline constexpr u64 SUB_ALIAS_BYTES = 10;
+inline constexpr u64 SUB_UPSCALE_MOTION = 11;
+inline constexpr u64 SUB_UPSCALE_INPUT = 12;
+inline constexpr u64 SUB_UPSCALE_RUN = 13;
+inline constexpr u64 SUB_UPSCALE_OUTPUT = 14;
 
 enum class Kind : u8 {
     Segment,

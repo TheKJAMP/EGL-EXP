@@ -138,6 +138,10 @@ void UniformSnapshotTracker::Leave(u64 seq, u64 completed_seq) {
     arrival_clock.erase(seq);
 }
 
+void UniformSnapshotTracker::NoteCompleted(u64 completed_seq) noexcept {
+    latest_completed = (std::max)(latest_completed, completed_seq);
+}
+
 void UniformSnapshotTracker::NoteCpuEvent(u64 address) {
     if (enabled_from != 0) {
         cpu_events[address] = ++cpu_clock;
@@ -223,9 +227,25 @@ void UniformSnapshotTracker::NoteWrite(u64 begin, u64 end, u64 seq) {
     for (UniformSnapshotView* view : active) {
         Apply(*view, begin, end, seq, nullptr);
     }
-    if (last_history != std::pair{begin, end}) {
-        last_history = {begin, end};
-        VC::SharedUniformSnapshot().NoteGpuWrite(begin, end);
+    NoteHistory(begin, end);
+}
+
+void UniformSnapshotTracker::NoteHistory(u64 begin, u64 end) {
+    VC::UniformSnapshotShared& shared = VC::SharedUniformSnapshot();
+    const u64 epoch = shared.ForgetEpoch();
+    if (epoch != history_epoch) {
+        history_pages.fill(0);
+        history_epoch = epoch;
+    }
+    const u64 page = begin >> 12;
+    if (page != (end - 1) >> 12) {
+        shared.NoteGpuWrite(begin, end);
+        return;
+    }
+    u64& known = history_pages[page % history_pages.size()];
+    if (known != page + 1) {
+        shared.NoteGpuWrite(begin, end);
+        known = page + 1;
     }
 }
 

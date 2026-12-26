@@ -558,6 +558,32 @@ void SelectThreadCpuSets(HANDLE thread, const std::vector<ULONG>& ids) {
     }
 }
 
+void KeepOtherThreadsOffReplayCore(bool reserve) {
+    static bool applied = false;
+    if (!reserve && !applied) {
+        return;
+    }
+    using PFN_SetProcessDefaultCpuSets = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+    static const auto set = reinterpret_cast<PFN_SetProcessDefaultCpuSets>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessDefaultCpuSets")));
+    if (set == nullptr) {
+        return;
+    }
+    std::vector<ULONG> ids;
+    if (reserve) {
+        ids = CpuSets().shared;
+        ids.insert(ids.end(), CpuSets().efficiency.begin(), CpuSets().efficiency.end());
+    }
+    if (!set(GetCurrentProcess(), ids.empty() ? nullptr : ids.data(),
+             static_cast<ULONG>(ids.size()))) {
+        LOG_WARNING(Common, "SetProcessDefaultCpuSets failed: {}", Common::GetLastErrorMsg());
+        return;
+    }
+    applied = reserve;
+    LOG_INFO(Common, "Threads without a placement {} the replay core",
+             reserve ? "stay off" : "may use");
+}
+
 struct PerformanceThreads {
     std::mutex mutex;
     std::vector<std::pair<DWORD, HANDLE>> threads;
@@ -933,6 +959,36 @@ void SetCurrentThreadLinuxGroup(LinuxCoreGroup group) {
 }
 #endif
 
+#ifdef _WIN32
+RaisableThread::RaisableThread()
+    : handle{OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE,
+                        GetCurrentThreadId())},
+      previous{GetThreadPriority(GetCurrentThread())} {}
+
+RaisableThread::~RaisableThread() {
+    if (handle != nullptr) {
+        CloseHandle(handle);
+    }
+}
+
+void RaisableThread::Raise() {
+    if (handle != nullptr && previous < THREAD_PRIORITY_ABOVE_NORMAL) {
+        SetThreadPriority(handle, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+void RaisableThread::Restore() {
+    if (handle != nullptr) {
+        SetThreadPriority(handle, previous);
+    }
+}
+#else
+RaisableThread::RaisableThread() = default;
+RaisableThread::~RaisableThread() = default;
+void RaisableThread::Raise() {}
+void RaisableThread::Restore() {}
+#endif
+
 void SetCurrentThreadPriority(ThreadPriority new_priority) {
 #ifdef _WIN32
     int windows_priority = [&]() {
@@ -1050,6 +1106,7 @@ bool ReserveReplayCore(bool reserve) {
         for (const auto& [tid, handle] : state.threads) {
             SelectThreadCpuSets(handle, reserve ? sets.shared : sets.performance);
         }
+        KeepOtherThreadsOffReplayCore(reserve);
     }
     return true;
 #else

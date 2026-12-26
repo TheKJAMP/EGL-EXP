@@ -55,6 +55,7 @@ add_executable(tests
     core/system_test_context.h
     video_core/ampere_logged_numeric.cpp
     video_core/pipeline_optimization.cpp
+    video_core/geometry_outputs.cpp
     video_core/spirv_screen_linear.cpp
     video_core/depth_clamp_clip.cpp
     video_core/spirv_nan_safe_min_max.cpp
@@ -74,6 +75,7 @@ add_executable(tests
     common/cpu_layout.cpp
     common/event.cpp
     common/fibers.cpp
+    common/frame_stats.cpp
     common/game_presets.cpp
     common/settings_restart.cpp
     common/host_memory.cpp
@@ -196,11 +198,14 @@ add_executable(tests
     nvn/backing_log.cpp
     nvn/barrier_track.cpp
     nvn/bridge.cpp
+    nvn/compile_claims.cpp
     nvn/compute.cpp
     nvn/compute_census.cpp
     nvn/compute_legacy.cpp
     nvn/command_stream.cpp
     nvn/compute_vulkan.cpp
+    nvn/camera_motion.cpp
+    nvn/condition_lookahead.cpp
     nvn/condition_prefetch.cpp
     nvn/costsplit.cpp
     nvn/draw.cpp
@@ -211,6 +216,7 @@ add_executable(tests
     nvn/gpu_contents.cpp
     nvn/gpu_profile.cpp
     nvn/gpu_writes.cpp
+    nvn/handle_storage_memo.cpp
     nvn/hle_cmdbuf.cpp
     nvn/hle_cmdbuf_bind.cpp
     nvn/hle_core.cpp
@@ -228,6 +234,8 @@ add_executable(tests
     nvn/memory.cpp
     nvn/nvn_shader_containers.cpp
     nvn/pass_state.cpp
+    nvn/pending_write_index.cpp
+    nvn/input_use.cpp
     nvn/pipeline_cache.cpp
     nvn/pool_mirror.cpp
     nvn/present_chain.cpp

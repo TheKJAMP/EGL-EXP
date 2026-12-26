@@ -83,6 +83,22 @@ TEST_CASE("NVN parallel upload completes every layer exactly once before returni
     }
 }
 
+TEST_CASE("NVN background tasks run every slice once and finish before their owner", "[nvn]") {
+    for (const size_t count : {0u, 1u, 3u, 257u}) {
+        std::vector<std::atomic<u32>> visits(count);
+        const auto visit = [&](size_t i) { visits.at(i).fetch_add(1, std::memory_order_relaxed); };
+        {
+            Nvn::ParallelTask first{count, visit};
+            Nvn::ParallelTask moved{std::move(first)};
+            Nvn::ParallelTask second{count, visit};
+            Nvn::RunParallel(count, visit);
+            second.Wait();
+            second.Wait();
+        }
+        CHECK(std::ranges::all_of(visits, [](const auto& n) { return n.load() == 3; }));
+    }
+}
+
 TEST_CASE("NVN physical writes find every sparse alias and clip to the written bytes",
           "[nvn][nvn-storage-pressure]") {
     Nvn::SparseWriteRanges ranges;
@@ -239,13 +255,16 @@ TEST_CASE("NVN storage trim bounds the working set without flushing it on hard p
     CHECK(hard.GuestImageTarget(90, false, false) == hard.working_set_target);
     CHECK(hard.GuestImageTarget(90, true, true) == hard.working_set_target);
     CHECK(hard.GuestImageTarget(200, false, true) == hard.target);
+    CHECK(hard.SupersededTargetIdle() == 4);
     const auto soft = plan(3000_MiB, 9_GiB);
     CHECK(soft.GuestImageTarget(30, true, false) > 3000_MiB);
     CHECK(soft.GuestImageTarget(90, true, false) == soft.target);
     CHECK(soft.GuestImageTarget(90, false, false) > 3000_MiB);
+    CHECK(soft.SupersededTargetIdle() == 16);
     const auto ordinary = plan(4200_MiB, 5_GiB);
     CHECK(ordinary.GuestImageTarget(90, true, false) > 4200_MiB);
     CHECK(ordinary.GuestImageTarget(180, true, false) == ordinary.budget_target);
+    CHECK(ordinary.SupersededTargetIdle() == 60);
     const auto small = PlanStorageTrim(600_MiB, 512_MiB, 1_GiB,
                                        Nvn::MeasureStoragePressure(1_GiB, 2_GiB, 0));
     CHECK(small.working_set_target <= small.budget_target);
@@ -516,6 +535,36 @@ void Run(Nvn::Context& context, u64& seq, std::vector<u64> list) {
 }
 
 
+TEST_CASE("NVN smart BC keeps fine single-level textures in BC7", "[nvn][astc]") {
+    using S = Nvn::AstcStandin;
+    constexpr s32 astc_4x4 = 0x79;
+    constexpr s32 astc_8x6 = 0x7f;
+    constexpr s32 astc_8x8 = 0x80;
+    Nvn::SmartBc smart;
+    smart.enabled = smart.bc1 = smart.bc45 = smart.bc7 = true;
+    Nvn::Storage s;
+    s.extent = {64, 64, 1};
+    s.levels = 1;
+    for (const s32 format : {astc_4x4, astc_8x6}) {
+        s.desc.format = format;
+        CHECK(Nvn::SmartFilterFor(s, S::Bc1, smart) == S::Bc7);
+        CHECK(Nvn::SmartFilterFor(s, S::Bc3, smart) == S::Bc7);
+        CHECK(Nvn::SmartFilterFor(s, S::Bc4, smart) == S::Bc4);
+        CHECK(Nvn::SmartFilterFor(s, S::Bc5, smart) == S::Bc5);
+    }
+    s.desc.format = astc_8x8;
+    CHECK(Nvn::SmartFilterFor(s, S::Bc1, smart) == S::Bc1);
+    s.desc.format = astc_4x4;
+    s.levels = 2;
+    CHECK(Nvn::SmartFilterFor(s, S::Bc3, smart) == S::Bc3);
+    s.levels = 1;
+    smart.bc7 = false;
+    CHECK(Nvn::SmartFilterFor(s, S::Bc1, smart) == S::Bc1);
+    smart.bc7 = true;
+    s.extent = {2, 2, 1};
+    CHECK(Nvn::SmartFilterFor(s, S::Bc1, smart) == S::Bc3);
+}
+
 TEST_CASE("NVN staging copies fragmented guest pages and rejects a missing slice", "[nvn]") {
     constexpr u64 VA = 0x1000'0041;
     constexpr size_t SIZE = (5 << 20) + 37;
@@ -534,6 +583,30 @@ TEST_CASE("NVN staging copies fragmented guest pages and rejects a missing slice
     gap.Add(VA, 2 << 20);
     gap.Add(VA + (3 << 20), SIZE - (3 << 20));
     CHECK_FALSE(Nvn::ReadUploadBytes(gap, VA, result.data(), SIZE));
+}
+
+TEST_CASE("NVN background guest copies are complete after the wait and report a hole", "[nvn]") {
+    constexpr u64 VA = 0x1000'0041;
+    constexpr size_t SIZE = (5 << 20) + 37;
+    FakeMemory memory;
+    u8* const bytes = memory.Add(VA, SIZE);
+    for (size_t i = 0; i < SIZE; ++i) {
+        bytes[i] = static_cast<u8>(i * 13 + (i >> 20));
+    }
+    const auto read = [&](u64 va, u8* destination, size_t size) {
+        return memory.Read(va, destination, size);
+    };
+    std::vector<u8> result(SIZE + 2, 0xA5);
+    auto failed = std::make_shared<std::atomic<bool>>(false);
+    auto copy = Nvn::StartUploadRead(read, VA, result.data() + 1, SIZE, failed);
+    copy.Wait();
+    CHECK_FALSE(failed->load());
+    CHECK(std::memcmp(bytes, result.data() + 1, SIZE) == 0);
+    CHECK(result.front() == 0xA5);
+    CHECK(result.back() == 0xA5);
+    auto hole = Nvn::StartUploadRead(read, VA + 1, result.data(), SIZE, failed);
+    hole.Wait();
+    CHECK(failed->load());
 }
 
 TEST_CASE("MKW batched texture signatures keep every sampled line", "[nvn][mkw]") {
@@ -2356,6 +2429,73 @@ TEST_CASE("NVN sparse residency hands pending binds and page ownership to the GP
     CHECK(impl.SparseSubmitWait().second == 0u);
 }
 
+TEST_CASE("NVN sparse binds of one image queue behind each other without a CPU wait",
+          "[nvn][sparse][nvn-sparse-bind-async]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan || !vulkan->device->IsSparseBindingSupported() ||
+        !vulkan->device->CanUseUnbackedSparseImages()) {
+        SKIP("requires a sparse graphics queue");
+    }
+    auto& device = *vulkan->device;
+    const VkDevice logical = *device.GetLogical();
+    const auto signal = reinterpret_cast<PFN_vkSignalSemaphore>(
+        device.GetDispatchLoader().vkGetDeviceProcAddr(logical, "vkSignalSemaphore"));
+    REQUIRE(signal);
+    const VkSemaphoreTypeCreateInfo timeline{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+    };
+    const auto gate = device.GetLogical().CreateSemaphore({
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &timeline,
+    });
+    const VkSemaphoreSignalInfo release{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = *gate,
+        .value = 1,
+    };
+    Nvn::Context::Impl impl(device, vulkan->submit_mutex, nullptr, {.background_backing = false});
+    impl.last_replay_submit_semaphore = *gate;
+    impl.last_replay_submit_value = 1;
+    impl.sparse_pages =
+        std::make_shared<Nvn::SparsePagePool>(*impl.allocator, Nvn::SparsePagePool::PageBytes);
+    const u32 detached = impl.sparse_pages->Allocate(~0u);
+    REQUIRE(detached != Nvn::SparsePagePool::NoPage);
+    auto storage = std::make_shared<Nvn::Storage>();
+    const std::weak_ptr<Nvn::Storage> image_reference = storage;
+    const VkBindSparseInfo bind{.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    constexpr size_t BINDS = 4;
+    std::array<VkResult, BINDS> results{};
+    std::array<u8, BINDS> queued{};
+    auto submitted = std::async(std::launch::async, [&] {
+        for (size_t i = 0; i < BINDS; ++i) {
+            bool accepted = false;
+            const std::span<const u32> pages{&detached, i == 0 ? size_t{1} : size_t{0}};
+            results[i] = impl.SubmitSparseBind(bind, storage, pages, 0, accepted);
+            queued[i] = accepted;
+        }
+    });
+    const bool prompt = submitted.wait_for(2s) == std::future_status::ready;
+    const u64 used_while_pending = prompt ? impl.sparse_pages->UsedBytes() : 0;
+    const size_t pending = prompt ? impl.sparse_bind_flights.size() : 0;
+    const VkResult signalled = signal(logical, &release);
+    submitted.get();
+    REQUIRE(signalled == VK_SUCCESS);
+    REQUIRE(prompt);
+    storage.reset();
+    for (size_t i = 0; i < BINDS; ++i) {
+        CHECK(results[i] == VK_SUCCESS);
+        CHECK(queued[i] == 1);
+    }
+    CHECK(pending == BINDS);
+    CHECK(used_while_pending == Nvn::SparsePagePool::PageBytes);
+    impl.ImmediateSubmit([](Vulkan::vk::CommandBuffer) {});
+    impl.RetireSparseBinds();
+    CHECK(impl.sparse_bind_flights.empty());
+    CHECK(image_reference.expired());
+    CHECK(impl.sparse_pages->UsedBytes() == 0u);
+}
+
 TEST_CASE("NVN sparse bind rejection publishes no timeline dependency",
           "[nvn][sparse][nvn-sparse-bind-async]") {
     auto vulkan = MakeHeadlessVulkan();
@@ -3314,6 +3454,36 @@ TEST_CASE("NVN completed bulk uploads reuse staging without keeping the old byte
         REQUIRE(rig.Read(10 + index, WIDTH, HEIGHT) == expected);
     }
     CHECK(rig.context.Stats().staging_chunks_reused == 1);
+}
+
+TEST_CASE("NVN first uploads from GPU-only pools show the guest bytes of their submission",
+          "[nvn][staging-reuse]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    Rig rig(*vulkan, false, POOL_CPU_NO_ACCESS);
+    constexpr u32 SIZE = 512;
+    const auto source = MakeStorage(NVN_FORMAT_RGBA8, SIZE, SIZE, 1, PixelFormat::A8B8G8R8_UNORM,
+                                    VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+    REQUIRE(source.layout.size == 1_MiB);
+    std::array<std::vector<u8>, 4> images;
+    for (u32 index = 0; index < images.size(); ++index) {
+        images[index] = Gradient(SIZE, SIZE, static_cast<u8>(41 + index));
+        const auto bytes = SwizzleLevel0(source, images[index], 4, SIZE, SIZE);
+        std::memcpy(rig.texture_bytes + index * 1_MiB, bytes.data(), bytes.size());
+    }
+    for (u32 index = 0; index < images.size(); ++index) {
+        const auto& expected = images[index];
+        rig.context.CreateTexture(MakeTexture(10 + index, Rig::TEXTURE_POOL, index * 1_MiB,
+                                              NVN_FORMAT_RGBA8, SIZE, SIZE));
+        const auto shown = rig.Read(10 + index, SIZE, SIZE);
+        std::memset(rig.texture_bytes + index * 1_MiB, 0xEE, 1_MiB);
+        const size_t first_difference = static_cast<size_t>(
+            std::ranges::mismatch(shown, expected).in1 - shown.begin());
+        CAPTURE(index);
+        CHECK(first_difference == expected.size());
+    }
 }
 
 TEST_CASE("NVN window filters change actual presented pixels on every title and colour format",
@@ -4809,6 +4979,364 @@ TEST_CASE("NVN storage trim revisits a scaled-only target when its texels are re
     CHECK(impl.storage_cache_bytes == 0);
 }
 
+TEST_CASE("NVN storage trim measures the room for new and for spilled targets",
+          "[nvn][nvn-storage-pressure]") {
+    CHECK(Nvn::AllocationShortfall(0, 5_GiB, 64_MiB) == 0);
+    CHECK(Nvn::AllocationShortfall(8_GiB, 7_GiB, 1_GiB) == 0);
+    CHECK(Nvn::AllocationShortfall(8_GiB, 8_GiB - 16_MiB, 64_MiB) == 48_MiB);
+    CHECK(Nvn::AllocationShortfall(8_GiB, 9_GiB, 64_MiB) == 64_MiB);
+
+    CHECK(Nvn::SpillReturnCredit(0, 0) == 0);
+    CHECK(Nvn::SpillReturnCredit(8_GiB, 4_GiB) == 64_MiB);
+    CHECK(Nvn::SpillReturnCredit(8_GiB, 9_GiB) == 0);
+    for (u64 used = 6_GiB; used <= 8_GiB; used += 16_MiB) {
+        const u64 credit = Nvn::SpillReturnCredit(8_GiB, used);
+        CHECK(Nvn::MeasureStoragePressure(8_GiB, used + credit, 0).excess ==
+              Nvn::MeasureStoragePressure(8_GiB, used, 0).excess);
+    }
+}
+
+TEST_CASE("NVN storage trim releases dead targets and keeps up with their creation",
+          "[nvn][nvn-storage-pressure]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    using Impl = Nvn::Context::Impl;
+    Impl impl(*vulkan->device, vulkan->submit_mutex, nullptr, {.background_backing = false});
+    auto pool = std::make_shared<Nvn::Pool>();
+    pool->flags = Nvn::PoolFlag::CpuNoAccess;
+    impl.pools.emplace(11, pool);
+    auto& index = impl.storage_index[11];
+    const auto target = [&](u32 width, u32 height, u32 id) {
+        auto s = std::make_shared<Nvn::Storage>(MakeStorage(
+            NVN_FORMAT_RGBA8, width, height, 1, PixelFormat::A8B8G8R8_UNORM,
+            VK_FORMAT_R8G8B8A8_UNORM));
+        s->pool_serial = 11;
+        s->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        s->usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT;
+        s->vram_bytes = u64{width} * height * 4;
+        impl.CacheStorage({.pool_serial = 11, .width = width, .host_caps = id}, s);
+        index.Insert(*s);
+        REQUIRE(impl.EnsureImage(*s));
+        s->origin = Nvn::StorageOrigin::Gpu;
+        s->contents_valid = true;
+        s->gpu_write_gen = s->sync_gen = ++index.write_gen;
+        s->touched_seq = s->last_used_seq = 1;
+        return s;
+    };
+    impl.completed_seq.store(10);
+    const Nvn::StorageTrimPlan hard{.hard = true, .pressure = true};
+    auto old = target(256, 256, 0);
+
+    SECTION("a dead target in the bindless table") {
+        old->bindless_active_count = 1;
+        impl.stats.presents.store(100);
+        impl.TrimResidentImages(hard, true, 12);
+        REQUIRE(old->image);
+
+        const auto cover = target(512, 256, 1);
+        REQUIRE(cover->layout.size >= old->layout.size);
+        SECTION("is released after the submissions that may sample it") {
+            impl.TrimResidentImages(hard, false, 0);
+            REQUIRE(old->image);
+            impl.TrimResidentImages(hard, true, 12);
+            CHECK(impl.trim_superseded_pending);
+            REQUIRE(old->image);
+            CHECK_FALSE(old->released_superseded);
+            impl.completed_seq.store(11);
+            impl.TrimResidentImages(hard, true, 13);
+            REQUIRE(old->image);
+            impl.completed_seq.store(12);
+            impl.TrimResidentImages(hard, true, 14);
+            CHECK_FALSE(old->image);
+            CHECK_FALSE(old->contents_valid);
+            CHECK(old->released_superseded);
+            CHECK(cover->image);
+            REQUIRE(impl.retired.size() == 1);
+            CHECK(impl.retired.front().after_seq == 14);
+            impl.completed_seq.store(13);
+            impl.RetireCompleted();
+            CHECK(impl.retired.size() == 1);
+            impl.completed_seq.store(14);
+            impl.RetireCompleted();
+            CHECK(impl.retired.empty());
+            REQUIRE(impl.EnsureImage(*old));
+            CHECK_FALSE(old->released_superseded);
+        }
+        SECTION("waits again when it was written after it was found covered") {
+            impl.TrimResidentImages(hard, true, 12);
+            REQUIRE(old->image);
+            old->gpu_write_gen = old->sync_gen = ++index.write_gen;
+            cover->gpu_write_gen = cover->sync_gen = ++index.write_gen;
+            impl.completed_seq.store(12);
+            impl.TrimResidentImages(hard, true, 14);
+            CHECK(old->image);
+            impl.completed_seq.store(14);
+            impl.TrimResidentImages(hard, true, 16);
+            CHECK_FALSE(old->image);
+        }
+        SECTION("stays when it already took the newer texels") {
+            old->sync_gen = index.write_gen;
+            impl.TrimResidentImages(hard, true, 10);
+            CHECK(old->image);
+        }
+        SECTION("stays when the CPU can read its pool") {
+            pool->flags = 0;
+            impl.TrimResidentImages(hard, true, 10);
+            CHECK(old->image);
+        }
+        SECTION("stays when a newer write has the same texel layout") {
+            const auto alias = target(255, 256, 2);
+            REQUIRE(Impl::SharesTexels(*alias, *old));
+            impl.TrimResidentImages(hard, true, 10);
+            CHECK(old->image);
+        }
+    }
+    SECTION("a target overwritten only in part stays") {
+        const std::weak_ptr<Nvn::Storage> watched = old;
+        const auto half = target(128, 256, 1);
+        REQUIRE(half->layout.size < old->layout.size);
+        old.reset();
+        impl.stats.presents.store(1000);
+        impl.TrimResidentImages(hard, true, 12);
+        impl.ReclaimSuperseded(64_MiB);
+        CHECK_FALSE(watched.expired());
+    }
+    SECTION("a pass for superseded targets leaves every other image") {
+        const auto cover = target(512, 256, 1);
+        const auto guest = target(64, 64, 2);
+        guest->origin = Nvn::StorageOrigin::Cpu;
+        std::weak_ptr<Nvn::Storage> unnamed_guest;
+        {
+            const auto image = target(64, 64, 3);
+            image->origin = Nvn::StorageOrigin::Cpu;
+            unnamed_guest = image;
+        }
+        cover->gpu_write_gen = cover->sync_gen = ++index.write_gen;
+        const Nvn::StorageTrimPlan only{.pressure = true, .superseded_only = true};
+        old->last_used_present = 985;
+        impl.stats.presents.store(1000);
+        impl.TrimResidentImages(only, true, 12);
+        REQUIRE(old->image);
+        old->last_used_present = 984;
+        SECTION("and one that came back after a release") {
+            old->last_demoted_present = 950;
+            impl.TrimResidentImages(only, true, 12);
+            CHECK(old->image);
+            impl.TrimResidentImages(hard, true, 12);
+            CHECK_FALSE(old->image);
+        }
+        SECTION("but releases the dead one") {
+            impl.TrimResidentImages(only, true, 12);
+            CHECK_FALSE(old->image);
+            CHECK(cover->image);
+            CHECK(guest->image);
+            CHECK_FALSE(unnamed_guest.expired());
+        }
+    }
+    SECTION("room for a new target comes from dead ones no submission uses") {
+        const auto cover = target(512, 256, 1);
+        impl.stats.presents.store(100);
+        CHECK(impl.ReclaimSuperseded(1) == 0);
+        CHECK(old->image);
+        const std::weak_ptr<Nvn::Storage> watched = old;
+        const u64 bytes = old->vram_bytes;
+        old->touched_seq = 11;
+        old.reset();
+        CHECK(impl.ReclaimSuperseded(1) == 0);
+        REQUIRE_FALSE(watched.expired());
+        impl.completed_seq.store(11);
+        CHECK(impl.ReclaimSuperseded(1) == bytes);
+        CHECK(watched.expired());
+        CHECK(cover->image);
+        CHECK(impl.stats.allocation_reclaimed_bytes.load() == bytes);
+    }
+    SECTION("old targets that stay valid do not hide a newer dead one") {
+        constexpr u64 STRIDE = 1_MiB;
+        const auto place = [&](u64 slot, u64 seq) {
+            auto s = std::make_shared<Nvn::Storage>(MakeStorage(
+                NVN_FORMAT_RGBA8, 4, 4, 1, PixelFormat::A8B8G8R8_UNORM, VK_FORMAT_R8G8B8A8_UNORM));
+            s->pool_serial = 11;
+            s->pool_offset = slot * STRIDE;
+            s->usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            s->vram_bytes = 64;
+            impl.CacheStorage({.pool_serial = 11, .offset = s->pool_offset,
+                               .host_caps = static_cast<u32>(seq)}, s);
+            index.Insert(*s);
+            REQUIRE(impl.EnsureImage(*s));
+            s->origin = Nvn::StorageOrigin::Gpu;
+            s->contents_valid = true;
+            s->gpu_write_gen = s->sync_gen = ++index.write_gen;
+            s->touched_seq = s->last_used_seq = seq;
+            return s;
+        };
+        for (u64 i = 1; i <= 1100; ++i) {
+            place(i, i + 1);
+        }
+        const std::weak_ptr<Nvn::Storage> dead = place(2000, 1500);
+        const auto cover = place(2000, 1501);
+        impl.completed_seq.store(3000);
+        impl.stats.presents.store(100);
+        impl.TrimResidentImages(hard, true, 3001);
+        REQUIRE_FALSE(dead.expired());
+        CHECK(impl.trim_superseded_pending);
+        CHECK(impl.stats.storage_trim_capped.load() == 1);
+        ++index.write_gen;
+        impl.TrimResidentImages(hard, true, 3002);
+        CHECK(dead.expired());
+        CHECK(cover->image);
+        CHECK(impl.storage_cache.size() == 1102);
+    }
+    impl.EvictPoolStorages(11);
+    CHECK(impl.storage_cache_bytes == 0);
+}
+
+TEST_CASE("NVN new targets take the image of a dead one of the same shape under pressure",
+          "[nvn][nvn-storage-pressure]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    using Impl = Nvn::Context::Impl;
+    Impl impl(*vulkan->device, vulkan->submit_mutex, nullptr, {.background_backing = false});
+    impl.storage_cache_budget = 4_GiB;
+    impl.pools.emplace(11, std::make_shared<Nvn::Pool>());
+    auto& index = impl.storage_index[11];
+    const auto place = [&](u32 width, u64 offset) {
+        auto s = std::make_shared<Nvn::Storage>(MakeStorage(
+            NVN_FORMAT_RGBA8, width, 256, 1, PixelFormat::A8B8G8R8_UNORM,
+            VK_FORMAT_R8G8B8A8_UNORM));
+        s->pool_serial = 11;
+        s->pool_offset = offset;
+        s->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        s->usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        s->vram_bytes = u64{width} * 256 * 4;
+        impl.CacheStorage({.pool_serial = 11, .offset = offset, .width = width}, s);
+        index.Insert(*s);
+        return s;
+    };
+    const auto write = [&](Nvn::Storage& s) {
+        REQUIRE(impl.EnsureImage(s));
+        s.origin = Nvn::StorageOrigin::Gpu;
+        s.contents_valid = true;
+        s.gpu_write_gen = s.sync_gen = ++index.write_gen;
+        s.touched_seq = s.last_used_seq = 1;
+    };
+    impl.completed_seq.store(1);
+    impl.stats.presents.store(1);
+    auto old = place(256, 0);
+    write(*old);
+    const VkImage image = *old->image;
+    const auto cover = place(512, 0);
+    write(*cover);
+    REQUIRE(cover->layout.size >= old->layout.size);
+    const std::weak_ptr<Nvn::Storage> dead = old;
+    impl.stats.presents.store(100);
+    impl.trim_device_excess = 1;
+    const auto next = place(256, 8_MiB);
+
+    SECTION("a finished one no texture names") {
+        old.reset();
+        const u64 cached = impl.storage_cache_bytes;
+        write(*next);
+        CHECK(*next->image == image);
+        CHECK(dead.expired());
+        CHECK(next->current_layout == VK_IMAGE_LAYOUT_UNDEFINED);
+        CHECK(impl.stats.storages_taken_over.load() == 1);
+        CHECK(impl.storage_cache_bytes == cached);
+        CHECK(impl.storage_cache.size() == 2);
+        CHECK(index.spans.size() == 2);
+        CHECK(impl.stats.targets_new_shape.load() == 2);
+        CHECK(impl.stats.targets_new_place.load() == 1);
+        const auto again = place(256, 0);
+        write(*again);
+        CHECK(impl.stats.targets_same_place.load() == 1);
+    }
+    SECTION("but not without pressure") {
+        old.reset();
+        impl.trim_device_excess = 0;
+        write(*next);
+        CHECK(*next->image != image);
+        CHECK_FALSE(dead.expired());
+    }
+    SECTION("nor one a texture names") {
+        write(*next);
+        CHECK(*next->image != image);
+        CHECK(old->image);
+    }
+    SECTION("nor one the GPU may still use") {
+        old->touched_seq = 2;
+        old.reset();
+        write(*next);
+        CHECK(*next->image != image);
+        CHECK_FALSE(dead.expired());
+    }
+    SECTION("nor one whose texels nothing replaced") {
+        old->gpu_write_gen = old->sync_gen = ++index.write_gen;
+        old.reset();
+        write(*next);
+        CHECK(*next->image != image);
+        CHECK_FALSE(dead.expired());
+    }
+    SECTION("nor one used a few presents ago") {
+        old->last_used_present = 90;
+        old.reset();
+        write(*next);
+        CHECK(*next->image != image);
+        CHECK_FALSE(dead.expired());
+    }
+    SECTION("and a released one becomes a spare unless usage is over the budget") {
+        const bool hard = GENERATE(false, true);
+        impl.TrimResidentImages({.hard = hard, .pressure = true, .recycle_budget = 64_MiB}, true, 2);
+        CHECK_FALSE(old->image);
+        const u64 spares = hard ? 0 : 1;
+        CHECK(impl.recycled_images.size() == spares);
+        impl.trim_device_excess = 0;
+        write(*next);
+        CHECK(impl.stats.storages_recycled.load() == spares);
+    }
+}
+
+TEST_CASE("NVN spilled targets return to device memory within the credit and back off",
+          "[nvn][nvn-storage-pressure]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    using Impl = Nvn::Context::Impl;
+    Impl impl(*vulkan->device, vulkan->submit_mutex, nullptr, {.background_backing = false});
+    Nvn::Storage s = MakeStorage(NVN_FORMAT_RGBA8, 16, 16, 1, PixelFormat::A8B8G8R8_UNORM,
+                                 VK_FORMAT_R8G8B8A8_UNORM);
+    s.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    REQUIRE(impl.EnsureImage(s));
+    s.vram_bytes = 1024;
+    s.cached = true;
+    s.contents_valid = true;
+    s.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+    impl.spill_return_credit = 1500;
+    s.device_local = true;
+    CHECK_FALSE(impl.ShouldReturnToDevice(s));
+    s.device_local = false;
+    CHECK(impl.ShouldReturnToDevice(s));
+    s.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    CHECK_FALSE(impl.ShouldReturnToDevice(s));
+    s.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    s.device_local = true;
+    impl.NoteReturnedToDevice(s);
+    CHECK(impl.spill_return_credit == 476);
+    s.device_local = false;
+    CHECK_FALSE(impl.ShouldReturnToDevice(s));
+    impl.stats.presents.store(10);
+    impl.NoteReturnedToDevice(s);
+    impl.spill_return_credit = 4096;
+    CHECK_FALSE(impl.ShouldReturnToDevice(s));
+    impl.stats.presents.store(610);
+    CHECK(impl.ShouldReturnToDevice(s));
+    s.cached = false;
+}
+
 TEST_CASE("NVN feedback reuses space across changes of render size after GPU completion",
           "[nvn][nvn-storage-pressure][nvn-views]") {
     auto vulkan = MakeHeadlessVulkan();
@@ -5122,6 +5650,85 @@ TEST_CASE("SparsePagePool tracks stale shared pages, IsShared, and full-budget k
     CHECK_FALSE(pool.GuestSnapshot(priv).has_hash);
     CHECK(pool.GuestSnapshot(priv).generation == 0);
     pool.Free(priv);
+}
+
+TEST_CASE("SparsePagePool keeps GPU-written pages until their guest memory changes",
+          "[nvn][sparse]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    Nvn::Context::Impl impl(*vulkan->device, vulkan->submit_mutex, nullptr,
+                            {.background_backing = false});
+    constexpr u64 PAGE = Nvn::SparsePagePool::PageBytes;
+    Nvn::SparsePagePool pool(*impl.allocator, 2 * PAGE);
+    const Nvn::SparseAliasKey key{0x1000'0000ULL, 0xABCDULL};
+    const Nvn::SparseAliasKey other_view{0x1000'0000ULL, 0x1234ULL};
+    const Nvn::SparseAliasKey elsewhere{0x2000'0000ULL, 0xABCDULL};
+    bool reused = false;
+
+    const u32 window = pool.AcquireShared(key, ~0u, 1, reused);
+    REQUIRE(window != Nvn::SparsePagePool::NoPage);
+    pool.NoteGpuWrite(window);
+    pool.Free(window);
+    CHECK(pool.ParkedBytes() == PAGE);
+
+    SECTION("a later view of the same memory sees the written page") {
+        const u32 map = pool.AcquireShared(key, ~0u, 2, reused);
+        CHECK(map == window);
+        CHECK(reused);
+        CHECK(pool.ParkedBytes() == 0);
+        CHECK(pool.SharedSavedBytes() == 0);
+        pool.MarkSharedStale(map);
+        pool.Free(map);
+        CHECK(pool.ParkedBytes() == 0);
+    }
+    SECTION("a peer can tell whether the pages still hold the GPU's result") {
+        const u32 map = pool.AcquireShared(key, ~0u, 2, reused);
+        const std::array held{map};
+        const std::array missing{map, Nvn::SparsePagePool::NoPage};
+        CHECK(pool.HoldGpuContents(held));
+        CHECK_FALSE(pool.HoldGpuContents(missing));
+        const u64 losses = pool.GpuContentLosses();
+        pool.MarkSharedStale(map);
+        CHECK_FALSE(pool.HoldGpuContents(held));
+        CHECK(pool.GpuContentLosses() == losses + 1);
+        pool.NoteGpuWrite(map);
+        pool.Free(map);
+    }
+    SECTION("a write to the guest memory drops it") {
+        pool.DropParked(key.source + PAGE, PAGE);
+        CHECK(pool.ParkedBytes() == PAGE);
+        CHECK(pool.LastLoss(key.source) == Nvn::GpuContentLoss::None);
+        pool.DropParked(key.source + PAGE - 1, 1);
+        CHECK(pool.ParkedBytes() == 0);
+        CHECK(pool.LastLoss(key.source) == Nvn::GpuContentLoss::GuestWrite);
+        const u32 map = pool.AcquireShared(key, ~0u, 2, reused);
+        CHECK_FALSE(reused);
+        pool.Free(map);
+    }
+    SECTION("a GPU write through another view supersedes it") {
+        const u32 view = pool.AcquireShared(other_view, ~0u, 2, reused);
+        CHECK_FALSE(reused);
+        CHECK(pool.ParkedBytes() == PAGE);
+        pool.NoteGpuWrite(view);
+        CHECK(pool.ParkedBytes() == 0);
+        pool.MarkSharedStale(view);
+        pool.Free(view);
+    }
+    SECTION("live tiles take its room when the budget is full") {
+        CHECK(pool.HasRoom());
+        const u32 first = pool.AcquireShared(elsewhere, ~0u, 2, reused);
+        CHECK(pool.HasRoom());
+        const u32 second = pool.Allocate(~0u);
+        CHECK(second != Nvn::SparsePagePool::NoPage);
+        CHECK(pool.ParkedBytes() == 0);
+        CHECK_FALSE(pool.HasRoom());
+        pool.Free(first);
+        pool.Free(second);
+    }
+    pool.DropParked(0, ~u64{0});
+    CHECK(pool.UsedBytes() == 0);
 }
 
 TEST_CASE("NVN mirror pools retain partial-page GPU writes, trust full-page writes, and prefetch "

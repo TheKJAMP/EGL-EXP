@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include "common/frame_stats.h"
 #include "common/progress_counter.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -256,6 +257,7 @@ void PhysicalCore::LogBacktrace(KernelCore& kernel) {
 }
 
 void PhysicalCore::Idle(KernelCore& kernel) {
+    const Common::FrameStats::GuestIdleScope idle{m_core_index};
     static const long long spin_setting = [] {
         const char* text = std::getenv("EDEN_NX2_IDLE_SPIN_US");
         return text ? std::strtoll(text, nullptr, 10) : -1LL;

@@ -44,9 +44,13 @@ public:
     void Forget(u64 begin, u64 end);
     u64 ExcludeGpuWritten(std::vector<UniformBindingRange>& ranges) const;
     [[nodiscard]] size_t Runs() const;
+    [[nodiscard]] u64 ForgetEpoch() const noexcept {
+        return forget_epoch.load(std::memory_order_acquire);
+    }
 
 private:
     std::atomic<UniformSnapshotMode> mode{UniformSnapshotMode::Off};
+    std::atomic<u64> forget_epoch{1};
     mutable std::mutex mutex;
     std::map<u64, u64> written;
 };

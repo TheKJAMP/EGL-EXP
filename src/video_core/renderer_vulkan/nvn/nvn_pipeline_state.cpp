@@ -591,6 +591,45 @@ TranslationState MakeTranslationState(const GraphicsFixedState& key_state,
     return out;
 }
 
+void FeedMissingInputs(std::array<u8, MAX_VERTEX_ATTRIBUTES>& types, u64 input_types) noexcept {
+    for (u32 location = 0; location < MAX_VERTEX_ATTRIBUTES; ++location) {
+        if (types[location] != static_cast<u8>(Shader::AttributeType::Disabled)) {
+            continue;
+        }
+        if (const auto type = FeedableInputType(input_types, location)) {
+            types[location] = static_cast<u8>(*type);
+        }
+    }
+}
+
+TranslationState VisibleState(const TranslationState& state,
+                              const TranslationReads& reads) noexcept {
+    TranslationState out = state;
+    const bool points =
+        state.input_topology == static_cast<u32>(Shader::InputTopology::Points);
+    if (!reads.topology && !points) {
+        out.input_topology = static_cast<u32>(Shader::InputTopology::Triangles);
+    }
+    if (!reads.point_size && !points) {
+        out.point_size_bits = 0;
+    }
+    if (state.alpha_func == 0) {
+        out.alpha_ref_bits = 0;
+    }
+    for (u32 slot = 0; slot < MAX_COLOR_TARGETS; ++slot) {
+        if ((reads.color_outputs & (1U << slot)) == 0) {
+            out.color_output_types[slot] = 0;
+        }
+    }
+    FeedMissingInputs(out.vertex_types, reads.input_types);
+    for (u32 location = 0; location < MAX_VERTEX_ATTRIBUTES; ++location) {
+        if ((reads.vertex_types & (1U << location)) == 0) {
+            out.vertex_types[location] = 0;
+        }
+    }
+    return out;
+}
+
 bool ShadesEarlierDepth(const GraphicsFixedState& state) noexcept {
     const DynamicFixedState fixed = MakeDynamicFixedState(state);
     return state.channel_mask != 0 && VCN::ColorState::BlendEnableMask(state.color) == 0 &&
@@ -850,10 +889,12 @@ Shader::AttributeType VertexAttributeType(const GraphicsFixedState& key_state, V
 }
 
 void BuildVertexInput(const Device& device, const GraphicsFixedState& layout, u32 attributes_read,
-                      VertexInput& out, std::vector<std::string>& issues) {
+                      u64 input_types, VertexInput& out, std::vector<std::string>& issues) {
     out.binding_count = 0;
     out.attribute_count = 0;
     out.used_streams = 0;
+    out.feeds_missing = false;
+    u32 supplied = 0;
     const u32 max_bindings = std::min<u32>(MAX_VERTEX_STREAMS, device.GetMaxVertexInputBindings());
     const u32 max_attributes =
         std::min<u32>(MAX_VERTEX_ATTRIBUTES, device.GetMaxVertexInputAttributes());
@@ -894,6 +935,34 @@ void BuildVertexInput(const Device& device, const GraphicsFixedState& layout, u3
             .offset = VCN::VertexAttribState::Offset(word),
         };
         out.used_streams |= 1u << stream;
+        supplied |= 1u << location;
+    }
+    for (u32 location = 0; location < max_attributes; ++location) {
+        const auto type = FeedableInputType(input_types, location);
+        if (!type || (attributes_read & ~supplied & (1u << location)) == 0) {
+            continue;
+        }
+        out.attributes[out.attribute_count++] = {
+            .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+            .pNext = nullptr,
+            .location = location,
+            .binding = MISSING_INPUT_BINDING,
+            .format = *type == Shader::AttributeType::Float       ? VK_FORMAT_R32G32B32A32_SFLOAT
+                      : *type == Shader::AttributeType::SignedInt ? VK_FORMAT_R32G32B32A32_SINT
+                                                                  : VK_FORMAT_R32G32B32A32_UINT,
+            .offset = 0,
+        };
+        out.feeds_missing = true;
+    }
+    if (out.feeds_missing) {
+        out.bindings[out.binding_count++] = {
+            .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+            .pNext = nullptr,
+            .binding = MISSING_INPUT_BINDING,
+            .stride = 0,
+            .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+            .divisor = 1,
+        };
     }
     for (u32 stream = 0; stream < MAX_VERTEX_STREAMS; ++stream) {
         if ((out.used_streams & (1u << stream)) == 0) {
@@ -1128,7 +1197,7 @@ void DescribeGraphicsPipeline(const Device& device, const GraphicsPipelineParams
         !params.mesh && params.vertex_input == VertexInputMode::Dynamic;
     if (!dynamic_vertex_input && !params.mesh) {
         VertexInput layout;
-        BuildVertexInput(device, state, params.attributes_read, layout, issues);
+        BuildVertexInput(device, state, params.attributes_read, 0, layout, issues);
         for (u32 i = 0; i < layout.attribute_count; ++i) {
             const VkVertexInputAttributeDescription2EXT& attribute = layout.attributes[i];
             out.vertex_attributes.push_back({

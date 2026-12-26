@@ -439,18 +439,30 @@ std::optional<u32> DrawContext::ReadBindingHandleWord(const VC::DescriptorLayout
             return 0;
         },
         [&](u32 index) -> VC::HandleProgramBuffer {
-            for (const VC::DescriptorBinding& storage : layout.bindings) {
-                if (storage.role == VC::DescriptorRole::StorageBuffer &&
-                    storage.stage == binding.stage && storage.storage_index == index) {
-                    const BufferBinding resolved = ResolveStorageBinding(storage, 0);
-                    return {resolved.address, resolved.size};
-                }
-            }
-            return {};
+            return handle_storage_memo.Get(
+                &layout, stage, index, [&]() -> VC::HandleProgramBuffer {
+                    for (const VC::DescriptorBinding& storage : layout.bindings) {
+                        if (storage.role == VC::DescriptorRole::StorageBuffer &&
+                            storage.stage == binding.stage && storage.storage_index == index) {
+                            const BufferBinding resolved = ResolveStorageBinding(storage, 0);
+                            return {resolved.address, resolved.size};
+                        }
+                    }
+                    return {};
+                });
         },
         [&](u64 address) -> std::optional<u32> {
             u32 value = 0;
-            if (memory == nullptr || !memory->Read(address, &value, sizeof(value))) {
+            if (memory == nullptr) {
+                return std::nullopt;
+            }
+            if ((address & 0xFFFu) <= 0xFFCu) {
+                if (const u8* const bytes = memory->Pointer(address)) {
+                    std::memcpy(&value, bytes, sizeof(value));
+                    return value;
+                }
+            }
+            if (!memory->Read(address, &value, sizeof(value))) {
                 return std::nullopt;
             }
             return value;
@@ -1307,14 +1319,23 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
             ref.pool->backing == Pool::Backing::Imported && (write || impl.storage_mirror);
         const bool ubo_candidate = uniform && !write && impl.ubo_mirror && ref.pool != nullptr &&
                                    ref.pool->backing == Pool::Backing::Imported;
+        const bool split_shared = !unsized && !layout.uses_raw_global_memory &&
+                                  ref.direct_imported && impl.refused_shadow &&
+                                  debug.shadow_storage;
+        const bool split_candidate =
+            split_shared && write && !uniform &&
+            size <= (impl.pool_mirror_mode != 0 ? debug.refused_shadow_max_bytes
+                                                : debug.shadow_max_bytes);
         const bool shadowable =
-            ubo_candidate ||
+            ubo_candidate || split_candidate ||
             (storage_candidate && (impl.pool_mirror_mode != 0
                                        ? true
                                        : write && debug.shadow_storage && size <= debug.shadow_max_bytes));
         plan.shadow_candidates |= shadowable;
+        const bool split_reader = split_shared && !write && impl.pool_mirror_mode != 0;
         plan.UseRange(ref.pool, ref.pool_offset, size, write,
-                      static_cast<u32>(scratch_buffers.size()), shadowable, ubo_candidate,
+                      static_cast<u32>(scratch_buffers.size()), shadowable || split_reader,
+                      ubo_candidate,
                       ref.direct_imported);
         if (cs_mode != CostSplit::Mode::Count && !write) [[unlikely]] {
             CostSplitToRing(uniform ? CostSplit::Data::Uniform : CostSplit::Data::Storage, ref,
@@ -1343,7 +1364,7 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
             plan.shadow_candidates |= impl.ubo_mirror;
             plan.UseRange(ref.pool, ref.pool_offset, size, false,
                           static_cast<u32>(scratch_buffers.size()), impl.ubo_mirror, impl.ubo_mirror);
-            scratch_buffers.push_back({ref.buffer, ref.offset, size});
+            AppendBufferInfo(scratch_buffers, ref.buffer, ref.offset, size);
             return true;
         }
         u64 offset = ref.pool_offset;
@@ -1359,9 +1380,14 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
         }
         impl.NoteUse(*cached.ref.pool, plan.flight->seq);
         ++counters.uniform_snapshot_binds;
-        scratch_buffers.push_back(info);
+        AppendBufferInfo(scratch_buffers, info.buffer, info.offset, info.range);
         return true;
     };
+    const auto append_buffer = [&](const VkDescriptorBufferInfo& info) {
+        AppendBufferInfo(scratch_buffers, info.buffer, info.offset, info.range);
+    };
+    const HandleStorageMemo<VC::HandleProgramBuffer>::Scope handle_storage{handle_storage_memo,
+                                                                         &layout};
     const bool rescaling = impl.RescaleFactor().Active();
     u32 texture_index = 0;
     u32 image_index = 0;
@@ -1471,7 +1497,7 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                             ref = {cache.ref.buffer, cache.ref.offset, DRIVER_BANK_SIZE};
                         }
                     }
-                    scratch_buffers.push_back(ref);
+                    append_buffer(ref);
                     break;
                 }
                 case VC::DescriptorRole::HandleTable: {
@@ -1489,7 +1515,7 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                         }
                         ref = {cache.ref.buffer, cache.ref.offset, VC::HandleBankEnd};
                     }
-                    scratch_buffers.push_back(ref);
+                    append_buffer(ref);
                     break;
                 }
                 case VC::DescriptorRole::ProgramConstants:
@@ -1525,7 +1551,7 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                     if (!reuse_bindings || !slot_cache || !range.address || !range.size ||
                         InlineUpdatePending(range.address, range.size) ||
                         !reuse_uniform(range, *slot_cache)) {
-                        scratch_buffers.push_back(buffer_info(range, false, true, &site, slot_cache));
+                        append_buffer(buffer_info(range, false, true, &site, slot_cache));
                     }
                     break;
                 }
@@ -1567,13 +1593,13 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                     plan.shadow_candidates |= shadowable;
                     plan.UseRange(ref.pool, ref.pool_offset, ref.range, binding.is_written,
                                   static_cast<u32>(scratch_buffers.size()), shadowable);
-                    scratch_buffers.push_back({ref.buffer, ref.offset, ref.range});
+                    AppendBufferInfo(scratch_buffers, ref.buffer, ref.offset, ref.range);
                     continue;
                 }
                 const SinkSite site{stage, slot};
                 const bool indirect = binding.storage_source == VC::StorageSource::UniformBufferWord ||
                                       binding.storage_source == VC::StorageSource::ComputeUniformEntry;
-                scratch_buffers.push_back(
+                append_buffer(
                     buffer_info(resolved, binding.is_written, false, &site, slot_cache, indirect));
             }
             break;
@@ -1750,10 +1776,9 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                                     plan.images_resolved = false;
                                 }
                             }
-                            plan.bindings.push_back({static_cast<u32>(scratch_images.size()),
-                                                     use_index, view_texture, key,
-                                                     DummyViewType(binding.type), is_image,
-                                                     scratch});
+                            plan.BindImage(static_cast<u32>(scratch_images.size()), use_index,
+                                           view_texture, key, DummyViewType(binding.type), is_image,
+                                           scratch);
                         }
                     } else {
                         const bool row = binding.type == Shader::TextureType::Color1D &&
@@ -1924,7 +1949,10 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                                                 texture_ref.slot, noted_sampler,
                                                 VC::TextureIdOf(texture_word)});
                 }
-                scratch_images.push_back(info);
+                VkDescriptorImageInfo& appended = scratch_images.emplace_back();
+                appended.sampler = info.sampler;
+                appended.imageView = info.imageView;
+                appended.imageLayout = info.imageLayout;
             }
             (void)dummy_2d;
             if (binding_scaled) {
@@ -2251,9 +2279,20 @@ bool DrawContext::GpuWritten(u64 begin, u64 bytes) const {
 void DrawContext::NoteGpuWrite(u64 guest, u64 bytes) {
     u64 begin = guest;
     u64 end = guest + bytes;
+    if (WordBlock::Fits(begin, end) && written_words.TestAndSet(begin, end)) {
+        return;
+    }
+    auto& recent = recent_gpu_writes[((guest >> 4) ^ (guest >> 14)) % RECENT_GPU_WRITES];
+    if (recent.first <= begin && end <= recent.second) {
+        return;
+    }
+    recent = {begin, end};
     auto it = gpu_write_ranges.upper_bound(begin);
     if (it != gpu_write_ranges.begin()) {
         const auto previous = std::prev(it);
+        if (previous->second >= end) {
+            return;
+        }
         if (previous->second >= begin) {
             it = previous;
         }
@@ -2270,6 +2309,8 @@ void DrawContext::ForgetGpuWrites(u64 guest, u64 bytes) {
     if (gpu_write_ranges.empty() || bytes == 0) {
         return;
     }
+    recent_gpu_writes.fill({});
+    written_words.Clear();
     const u64 end = guest + bytes;
     auto it = gpu_write_ranges.upper_bound(guest);
     if (it != gpu_write_ranges.begin()) {
@@ -2772,12 +2813,14 @@ bool DrawContext::PrepareOutsidePass(DrawPlan& plan) {
         if (plan.mirror_ranges) {
             for (const DrawPlan::RangeUse& use : plan.ranges) {
                 if (use.pool->backing == Pool::Backing::Mirror && !use.direct_imported) {
+                    FlushShadowsOverlapping(*use.pool, use.offset, use.size);
                     mirror_upload_scratch.push_back({use.pool, use.offset, use.size});
                 }
             }
         }
         if (plan.raw_global) {
             for (Pool* const mp : impl.raw_table.mirror_pools) {
+                FlushShadowsOverlapping(*mp, 0, mp->size);
                 mirror_upload_scratch.push_back({mp, 0, mp->size});
             }
         }

@@ -127,8 +127,10 @@ std::vector<Target> FindThreads(const std::vector<std::string>& patterns) {
     return targets;
 }
 
-unsigned Walk(CONTEXT context, std::array<DWORD64, MaxDepth>& frames) {
-    unsigned depth = 0;
+#ifdef _MSC_VER
+__declspec(noinline)
+#endif
+void WalkFrames(CONTEXT& context, std::array<DWORD64, MaxDepth>& frames, unsigned& depth) {
     while (depth < MaxDepth && context.Rip != 0) {
         frames[depth++] = context.Rip;
         DWORD64 image_base{};
@@ -147,7 +149,23 @@ unsigned Walk(CONTEXT context, std::array<DWORD64, MaxDepth>& frames) {
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip, function, &context,
                          &handler_data, &establisher_frame, nullptr);
     }
-    return depth;
+}
+
+unsigned Walk(CONTEXT context, std::array<DWORD64, MaxDepth>& frames) {
+    volatile unsigned walked = 0;
+    unsigned depth = 0;
+#ifdef _MSC_VER
+    __try {
+        WalkFrames(context, frames, depth);
+        walked = depth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        walked = 1;
+    }
+#else
+    WalkFrames(context, frames, depth);
+    walked = depth;
+#endif
+    return walked;
 }
 
 struct Symbolizer {

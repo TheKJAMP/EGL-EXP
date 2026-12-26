@@ -286,7 +286,8 @@ void WriteQueries(Writer& w, std::span<const TextureQuery> queries) {
         w.U8(q.record.storage_image);
         w.U32(static_cast<u32>(q.info.type));
         w.U32(static_cast<u32>(q.info.format));
-        w.U8(q.info.is_integer ? 1 : 0);
+        const u32 reads = q.reads == VC::TextureRead::All ? 0 : q.reads;
+        w.U8(static_cast<u8>((q.info.is_integer ? 1 : 0) | (reads << 1)));
     }
 }
 
@@ -306,7 +307,14 @@ bool ReadQueries(Reader& r, std::vector<TextureQuery>& out, size_t limit = MAX_Q
             static_cast<u32>(Shader::TextureType::Color2DRect));
         q.info.format = r.Enum<Shader::TexturePixelFormat>(
             static_cast<u32>(Shader::TexturePixelFormat::D32_FLOAT_S8_UINT));
-        q.info.is_integer = r.U8() != 0;
+        const u8 packed = r.U8();
+        q.info.is_integer = (packed & 1) != 0;
+        if (const u8 reads = packed >> 1; reads != 0) {
+            if ((reads & ~VC::TextureRead::Mask) != 0) {
+                return false;
+            }
+            q.reads = reads;
+        }
         out.push_back(q);
     }
     return r.Ok();
@@ -366,6 +374,7 @@ bool DecodeShader(std::span<const u8> payload, ShaderRecord& out) {
     out.program_hash = r.U64();
     out.flags = r.U32();
     out.attributes_read = r.U32();
+    out.input_types = r.U64();
     out.outputs_written = r.U32();
     for (u32& v : out.workgroup_size) {
         v = r.U32();
@@ -641,6 +650,7 @@ std::vector<u8> EncodeShader(const ShaderRecord& record) {
     w.U64(record.program_hash);
     w.U32(record.flags);
     w.U32(record.attributes_read);
+    w.U64(record.input_types);
     w.U32(record.outputs_written);
     for (const u32 v : record.workgroup_size) {
         w.U32(v);

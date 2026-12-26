@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 
 #include <boost/container/small_vector.hpp>
@@ -45,6 +48,75 @@ bool AllowLiveGplOptimization(u64 title_id, const Device& device) {
     }();
     return enabled;
 }
+
+thread_local bool warming_thread = false;
+
+void RaiseTo(std::atomic<u64>& longest, u64 value) {
+    u64 current = longest.load(std::memory_order_relaxed);
+    while (current < value &&
+           !longest.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+    }
+}
+
+u64 NanosecondsSince(std::chrono::steady_clock::time_point start) {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count());
+}
+
+struct WarmupChoiceTimes {
+    std::atomic<u64> total_ns{};
+    std::atomic<u64> longest_ns{};
+};
+WarmupChoiceTimes warmup_choice_times;
+
+void ReportFirstUses(std::mutex& mutex, Detail::ProgramWarmup& warmup,
+                     Detail::ProgramWarmup::Inbox& inbox,
+                     const Detail::ProgramWarmup::Activity& activity,
+                     const GraphicsPipelineLibraryCache& libraries) {
+    std::unique_lock lock{mutex, std::try_to_lock};
+    if (!lock) {
+        return;
+    }
+    inbox.Deliver(warmup);
+    if (!warmup.TakeChanged()) {
+        return;
+    }
+    const auto uses = warmup.Uses();
+    const auto backlog = warmup.Backlog();
+    lock.unlock();
+    LOG_INFO(Render_Vulkan,
+             "[nvn] first use of programs after creation: {} within 0.1 s, {} within 1 s, {} "
+             "within 5 s, {} within 20 s, {} later, {} not announced; prepared with the same "
+             "recipe {}, with an alternate {}, with another recipe {}, not prepared {} ({} of them "
+             "within 1 s, {} later); prepared {} recipes and {} alternates, {} vertex type guesses corrected from the program; {} deleted before they were "
+             "prepared; still to prepare: {} matched or new, {} guesses, {} alternates",
+             uses.ages[0], uses.ages[1], uses.ages[2], uses.ages[3], uses.ages[4],
+             uses.unannounced, uses.same_recipe, uses.alternate_recipe, uses.other_recipe,
+             uses.unprepared, uses.unprepared_ages[0] + uses.unprepared_ages[1],
+             uses.unprepared_ages[2] + uses.unprepared_ages[3] + uses.unprepared_ages[4],
+             uses.recipes_prepared, uses.alternates_prepared, uses.corrected, uses.released, backlog.pending,
+             backlog.guesses, backlog.alternates);
+    constexpr u64 MS = 1'000'000;
+    const auto parts = libraries.WaitsForWarmParts();
+    const auto slow = libraries.SlowDrawParts();
+    LOG_INFO(Render_Vulkan,
+             "[nvn] program warmup: draws waited {} times, {} ms in total (longest {} ms) for a "
+             "part in the warmup and {} times, {} ms (longest {} ms) for a translation in another "
+             "thread; draws compiled {} parts of 2 ms or more themselves, {} ms (longest {} ms); the "
+             "warmup workers stood back {} ms for live compiles",
+             parts.count, parts.total_ns / MS, parts.longest_ns / MS, activity.hold_waits.load(),
+             activity.hold_wait_ns.load() / MS, activity.hold_wait_longest_ns.load() / MS,
+             slow.count, slow.total_ns / MS, slow.longest_ns / MS,
+             activity.yielded_ns.load() / MS);
+    const auto notes = inbox.Times();
+    LOG_INFO(Render_Vulkan,
+             "[nvn] program warmup notes: {} left by draws and program creation, {} us in total "
+             "(longest {} us); workers chose their next program in {} us in total (longest {} us)",
+             notes.count, notes.total_ns / 1000, notes.longest_ns / 1000,
+             warmup_choice_times.total_ns.load() / 1000,
+             warmup_choice_times.longest_ns.load() / 1000);
+}
 }
 
 bool PipelineCache::Impl::ShaderSet::QueriesMatch(const TextureOracle& oracle) const {
@@ -61,6 +133,27 @@ bool PipelineCache::Impl::ShaderSet::QueriesMatch(const TextureOracle& oracle) c
     return true;
 }
 
+TranslationReads PipelineCache::Impl::ShaderSet::Reads() const {
+    const auto& stages = translated.stages;
+    const bool geometry = stages[STAGE_GEOMETRY].record != nullptr;
+    return {
+        .input_types = stages[STAGE_VERTEX].record ? stages[STAGE_VERTEX].record->input_types : 0U,
+        .vertex_types = stages[STAGE_VERTEX].record ? stages[STAGE_VERTEX].types_read : 0U,
+        .color_outputs = stages[STAGE_FRAGMENT].record ? stages[STAGE_FRAGMENT].types_read : 0U,
+        .topology = geometry,
+        .point_size = geometry || stages[STAGE_MESH].record != nullptr,
+    };
+}
+
+bool PipelineCache::Impl::ShaderSet::StateMatches(const TranslationState& current) const {
+    const auto reads = Reads();
+    const auto wanted = VisibleState(current, reads);
+    return std::ranges::any_of(states, [&](const TranslationState& state) {
+        const auto known = VisibleState(state, reads);
+        return std::memcmp(&known, &wanted, sizeof(known)) == 0;
+    });
+}
+
 std::shared_ptr<PipelineCache::Impl::ShaderSet> PipelineCache::Impl::FindShaderSet(
     const TranslationKey& key, const TextureOracle& oracle) {
     std::scoped_lock lock{translation_mutex};
@@ -69,17 +162,38 @@ std::shared_ptr<PipelineCache::Impl::ShaderSet> PipelineCache::Impl::FindShaderS
         return nullptr;
     }
     for (const std::shared_ptr<ShaderSet>& set : it->second) {
-        if (set->QueriesMatch(oracle)) {
+        if (set->StateMatches(key.state) && set->QueriesMatch(oracle)) {
+            if (!warming_thread &&
+                std::ranges::none_of(set->states, [&](const TranslationState& state) {
+                    return std::memcmp(&state, &key.state, sizeof(state)) == 0;
+                })) {
+                ++stat_sets_other_state;
+            }
             return set;
         }
     }
     return nullptr;
 }
 
+void PipelineCache::Impl::NoteShaderSetMiss(const TranslationKey& key) {
+    std::scoped_lock lock{translation_mutex};
+    const auto it = translations.find(key);
+    if (it == translations.end()) {
+        ++stat_set_misses_new;
+    } else if (std::ranges::any_of(it->second, [&](const std::shared_ptr<ShaderSet>& set) {
+                   return set->StateMatches(key.state);
+               })) {
+        ++stat_set_misses_textures;
+    } else {
+        ++stat_set_misses_state;
+    }
+}
+
 std::shared_ptr<PipelineCache::Impl::ShaderSet> PipelineCache::Impl::AddShaderSet(
     const TranslationKey& key, TranslateOutput translated) {
     auto set = std::make_shared<ShaderSet>();
     set->translated = std::move(translated);
+    set->states.push_back(key.state);
     std::scoped_lock lock{translation_mutex};
     translations[key].push_back(set);
     return set;
@@ -96,7 +210,18 @@ PipelineCache::Impl::TranslationHold::TranslationHold(Impl& impl_, const Transla
         flight = slot;
         ++flight->users;
     }
-    lock = std::unique_lock{flight->mutex};
+    lock = std::unique_lock{flight->mutex, std::try_to_lock};
+    if (!lock.owns_lock()) {
+        const auto start = std::chrono::steady_clock::now();
+        lock.lock();
+        if (!warming_thread) {
+            auto& activity = impl.warmup_activity;
+            const u64 ns = NanosecondsSince(start);
+            ++activity.hold_waits;
+            activity.hold_wait_ns += ns;
+            RaiseTo(activity.hold_wait_longest_ns, ns);
+        }
+    }
 }
 
 PipelineCache::Impl::TranslationHold::~TranslationHold() {
@@ -234,58 +359,168 @@ void PipelineCache::Impl::QueueOptimize(std::shared_ptr<GraphicsPipeline> pipeli
 }
 
 void PipelineCache::Impl::OnPresent() {
-    present_counter.fetch_add(1, std::memory_order_relaxed);
+    constexpr u64 REPORT_INTERVAL = 600;
+    const u64 present = present_counter.fetch_add(1, std::memory_order_relaxed);
+    if (warm_workers && present % REPORT_INTERVAL == REPORT_INTERVAL - 1) {
+        ReportFirstUses(warmup_mutex, program_warmup, warmup_inbox, warmup_activity,
+                        *library_cache);
+        warmup_ready = true;
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] compute compiles that joined one in flight: {}, waited {} us",
+                 stat_compute_joined.load(), stat_compute_joined_ns.load() / 1000);
+        const std::array<u64, 5> sets{
+            stat_gpl_reused.load(),          stat_sets_other_state.load(),
+            stat_set_misses_new.load(),      stat_set_misses_state.load(),
+            stat_set_misses_textures.load(),
+        };
+        if (std::exchange(reported_sets, sets) != sets) {
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] shader sets for draws: {} found translated ({} of them for a state that "
+                     "differs only where the shaders do not look); translated by the draw: {} new "
+                     "programs, {} for another state, {} for other textures",
+                     sets[0], sets[1], sets[2], sets[3], sets[4]);
+        }
+    }
     QueueProgramWarmup();
 }
 
 void PipelineCache::Impl::ObserveProgram(const GraphicsRequest& request) {
     if (GplEnabled() && options.prefetch_graphics) {
-        std::scoped_lock lock{gpl_mutex};
-        program_warmup.Observe(request);
+        warmup_inbox.Observe(request);
+        QueueProgramWarmup();
     }
 }
 
-void PipelineCache::Impl::QueueProgramWarmup() {
-    if (!optimize_workers || !options.prefetch_graphics || !loader_done.load() ||
-        live_recipe_compiles.load() || stopping.load() ||
-        !AllowSpeculativeLibraryWarmup(options.title_id, device) ||
-        stat_gpl_fast_links.load(std::memory_order_relaxed) == 0) {
-        return;
+bool PipelineCache::Impl::WarmupMustYield() const {
+    return stopping.load() ||
+           live_recipe_compiles.load() >= (std::max)(async_worker_count, size_t{1});
+}
+
+bool PipelineCache::Impl::MayWarmPrograms() const {
+    return warm_workers && options.prefetch_graphics &&
+           (loader_done.load() || loaded_recipes_done.load()) && !stopping.load() &&
+           AllowSpeculativeLibraryWarmup(options.title_id, device) && !ShaderLog::Enabled() &&
+           Debug::Get().dump_spirv.empty();
+}
+
+bool PipelineCache::Impl::WarmComputePromptly(const StageProgram& program,
+                                              const std::shared_ptr<const void>& owner) {
+    if (!prompt_workers || !owner || !program.hash || !program.code || !program.control ||
+        !MayWarmPrograms()) {
+        return false;
     }
     {
         std::scoped_lock lock{gpl_mutex};
-        if (warming_program || !program_warmup.Ready()) {
-            return;
+        if (prompt_seen.contains(program.hash)) {
+            return true;
         }
-        warming_program = true;
+        if (warmups_paused || prompt_running >= prompt_threads) {
+            return false;
+        }
+        prompt_seen.insert(program.hash);
+        ++prompt_running;
         ++gpl_outstanding;
     }
     const auto done = [this] {
         {
             std::scoped_lock lock{gpl_mutex};
-            warming_program = false;
+            --prompt_running;
             --gpl_outstanding;
         }
         gpl_cv.notify_all();
     };
     try {
-        optimize_workers->QueueWork([this, done] {
+        prompt_workers->QueueWork(
+            [this, done, work = ProgramWarmup::ComputeWork{program, owner}] {
+                SCOPE_EXIT { done(); };
+                if (stopping.load()) {
+                    return;
+                }
+                try {
+                    WarmCompute(work);
+                } catch (const std::exception& e) {
+                    LOG_DEBUG(Render_Vulkan, "[nvn] skipped compute warmup: {}", e.what());
+                }
+            });
+    } catch (...) {
+        done();
+        throw;
+    }
+    return true;
+}
+
+void PipelineCache::Impl::QueueProgramWarmup() {
+    if (!MayWarmPrograms()) {
+        return;
+    }
+    {
+        std::scoped_lock lock{gpl_mutex};
+        if (warmups_paused || warming_programs >= warm_worker_limit ||
+            !(warmup_inbox.Waiting() || warmup_ready.load())) {
+            return;
+        }
+        ++warming_programs;
+        ++gpl_outstanding;
+    }
+    const auto done = [this] {
+        {
+            std::scoped_lock lock{gpl_mutex};
+            --warming_programs;
+            --gpl_outstanding;
+        }
+        gpl_cv.notify_all();
+    };
+    try {
+        warm_workers->QueueWork([this, done] {
             SCOPE_EXIT { done(); };
-            if (stopping.load() || live_recipe_compiles.load() ||
-                ShaderLog::Enabled() || !Debug::Get().dump_spirv.empty()) {
+            if (ShaderLog::Enabled() || !Debug::Get().dump_spirv.empty()) {
                 return;
             }
-            try {
-                std::optional<ProgramWarmup::Work> work;
-                {
-                    std::scoped_lock lock{gpl_mutex};
-                    work = program_warmup.Next();
+            warming_thread = true;
+            SCOPE_EXIT { warming_thread = false; };
+            auto& activity = warmup_activity;
+            while (!stopping.load()) {
+                if (WarmupMustYield()) {
+                    const auto start = std::chrono::steady_clock::now();
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                    activity.yielded_ns += NanosecondsSince(start);
+                    continue;
                 }
-                if (work) {
+                try {
+                    std::optional<ProgramWarmup::ComputeWork> compute_work;
+                    std::optional<ProgramWarmup::Work> work;
+                    bool more = false;
+                    {
+                        std::scoped_lock lock{warmup_mutex};
+                        const auto start = std::chrono::steady_clock::now();
+                        warmup_inbox.Deliver(program_warmup);
+                        compute_work = program_warmup.NextCompute();
+                        if (!compute_work) {
+                            work = program_warmup.Next();
+                        }
+                        const bool ready = program_warmup.Ready();
+                        warmup_ready = ready;
+                        more = !compute_work && !work && (ready || warmup_inbox.Waiting());
+                        const u64 ns = NanosecondsSince(start);
+                        warmup_choice_times.total_ns += ns;
+                        if (ns > warmup_choice_times.longest_ns.load()) {
+                            warmup_choice_times.longest_ns = ns;
+                        }
+                    }
+                    if (more) {
+                        continue;
+                    }
+                    if (compute_work) {
+                        WarmCompute(*compute_work);
+                        continue;
+                    }
+                    if (!work) {
+                        return;
+                    }
                     WarmProgram(*work);
+                } catch (const std::exception& e) {
+                    LOG_DEBUG(Render_Vulkan, "[nvn] skipped program warmup: {}", e.what());
                 }
-            } catch (const std::exception& e) {
-                LOG_DEBUG(Render_Vulkan, "[nvn] skipped program warmup: {}", e.what());
             }
         });
     } catch (...) {
@@ -294,7 +529,31 @@ void PipelineCache::Impl::QueueProgramWarmup() {
     }
 }
 
-void PipelineCache::Impl::WarmProgram(const ProgramWarmup::Work& work) {
+void PipelineCache::Impl::WarmCompute(const ProgramWarmup::ComputeWork& work) {
+    const ComputeKey key{.hash = work.program.hash, .try_switch_hash = TrySwitchesHash()};
+    {
+        std::scoped_lock lock{pipeline_mutex};
+        if (compute.contains(key) || pending_compute.contains(key)) {
+            return;
+        }
+    }
+    const VC::NvnEnvironmentOptions environment{};
+    TranslateInput input;
+    input.purpose = TranslateInput::Purpose::ProgramHint;
+    input.oracle = &DEFAULT_ORACLE;
+    input.environment = &environment;
+    input.programs[STAGE_COMPUTE] = &work.program;
+    TranslateOutput translated;
+    if (!Translate(input, translated) || stopping.load()) {
+        return;
+    }
+    if (AssembleCompute(translated.stages[STAGE_COMPUTE], translated.compute_layout, false)) {
+        ++stat_compute_warmed;
+        ++new_since_vk_write;
+    }
+}
+
+void PipelineCache::Impl::WarmProgram(const ProgramWarmup::Work& work, bool may_correct) {
     const auto& [state, targets] = work.recipe;
     const auto translation =
         MakeTranslationState(state, targets, vertex_input_mode, must_emulate_scaled_formats);
@@ -302,16 +561,52 @@ void PipelineCache::Impl::WarmProgram(const ProgramWarmup::Work& work) {
     input.purpose = TranslateInput::Purpose::ProgramHint;
     input.oracle = &DEFAULT_ORACLE;
     input.translation = &translation;
-    input.programs[STAGE_VERTEX] = &work.vertex;
-    input.programs[STAGE_FRAGMENT] = &work.fragment;
+    for (u32 stage = 0; stage < GRAPHICS_STAGE_COUNT; ++stage) {
+        if (work.stages[stage].hash) {
+            input.programs[stage] = &work.stages[stage];
+        }
+    }
 
-    auto set = std::make_shared<ShaderSet>();
-    if (!Translate(input, set->translated) || stopping.load()) {
+    TranslationKey key;
+    for (u32 stage = 0; stage < GRAPHICS_STAGE_COUNT; ++stage) {
+        key.hashes[stage] = work.stages[stage].hash;
+    }
+    key.state = translation;
+    key.try_switch_hash = TrySwitchesHash();
+    key.Finalize();
+    std::shared_ptr<ShaderSet> set;
+    ProgramWarmup::Recipe corrected = work.recipe;
+    InputUse use;
+    bool wrong_guess = false;
+    {
+        const TranslationHold hold{*this, key};
+        set = FindShaderSet(key, DEFAULT_ORACLE);
+        if (!set) {
+            TranslateOutput translated;
+            if (!Translate(input, translated) || stopping.load()) {
+                return;
+            }
+            use = translated.stages[STAGE_VERTEX].input_use;
+            wrong_guess = may_correct && use.Correct(corrected.state.vertex_types);
+            if (!wrong_guess) {
+                set = AddShaderSet(key, std::move(translated));
+                if (feed_missing_inputs && (use.integers & ~use.floats) != 0) {
+                    warmup_inbox.Correct(work, work.recipe, use);
+                }
+            }
+        }
+    }
+    if (wrong_guess) {
+        warmup_inbox.Correct(work, corrected, use);
+        WarmProgram({work.stages, work.owner, corrected}, false);
         return;
     }
     std::array<const StageArtifact*, GRAPHICS_STAGE_COUNT> stages{};
-    stages[STAGE_VERTEX] = &set->translated.stages[STAGE_VERTEX];
-    stages[STAGE_FRAGMENT] = &set->translated.stages[STAGE_FRAGMENT];
+    for (u32 stage = 0; stage < GRAPHICS_STAGE_COUNT; ++stage) {
+        if (set->translated.stages[stage].record) {
+            stages[stage] = &set->translated.stages[stage];
+        }
+    }
     AssembleGraphics(state, targets, stages, set, Assembly::WarmParts);
 }
 
@@ -371,8 +666,8 @@ void PipelineCache::Impl::PrepareProgram(const std::array<StageProgram, STAGE_CO
         return;
     }
     if (GplEnabled() && options.prefetch_graphics) {
-        std::scoped_lock lock{gpl_mutex};
-        program_warmup.Enqueue(stages, owner);
+        warmup_inbox.Enqueue(stages, owner);
+        QueueProgramWarmup();
     }
     constexpr size_t MAX_STAGES = 128;
     constexpr size_t MAX_BYTES = 8U << 20;
@@ -455,6 +750,9 @@ std::shared_ptr<PipelineCache::Impl::ShaderSet> PipelineCache::Impl::FindShaderS
                    (!have || have->id == want->id);
         }
         if (same) {
+            if (!set->StateMatches(key.state)) {
+                set->states.push_back(key.state);
+            }
             return set;
         }
     }

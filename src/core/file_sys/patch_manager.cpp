@@ -70,12 +70,27 @@ constexpr std::array OCARINA_MAX_RESOLUTION{
 };
 
 constexpr std::array OCARINA_REAL_TIME{
-    BuiltinPatchWord{Service::Nx2OotTime::DeltaOffset, 0x00000000, 0x3F800000},
-    BuiltinPatchWord{Service::Nx2OotTime::LoadDeltaOffset, 0x00000000,
+    BuiltinPatchWord{Service::Nx2OotTime::LaunchHook.delta_offset, 0x00000000, 0x3F800000},
+    BuiltinPatchWord{Service::Nx2OotTime::LaunchHook.delta_offset + 0x4, 0x00000000, 0x1CFFFFE8},
+    BuiltinPatchWord{Service::Nx2OotTime::LaunchHook.delta_offset + 0x8, 0x00000000, 0x172A82B8},
+    BuiltinPatchWord{Service::Nx2OotTime::LaunchHook.hook_offset, 0x1E201828,
+                     Service::Nx2OotTime::LaunchHook.hook_instruction},
+};
+
+constexpr std::array OCARINA_REAL_TIME_113{
+    BuiltinPatchWord{Service::Nx2OotTime::Version113Hook.delta_offset, 0x00000000, 0x3F800000},
+    BuiltinPatchWord{Service::Nx2OotTime::Version113Hook.delta_offset + 0x4, 0x00000000,
                      0x1CFFFFE8},
-    BuiltinPatchWord{Service::Nx2OotTime::ReturnOffset, 0x00000000, 0x172A82B8},
-    BuiltinPatchWord{Service::Nx2OotTime::HookOffset, 0x1E201828,
-                     Service::Nx2OotTime::HookInstruction},
+    BuiltinPatchWord{Service::Nx2OotTime::Version113Hook.delta_offset + 0x8, 0x00000000,
+                     0x1E210908},
+    BuiltinPatchWord{Service::Nx2OotTime::Version113Hook.delta_offset + 0xC, 0x00000000,
+                     0x1E222842},
+    BuiltinPatchWord{Service::Nx2OotTime::Version113Hook.delta_offset + 0x10, 0x00000000,
+                     0x1E221908},
+    BuiltinPatchWord{Service::Nx2OotTime::Version113Hook.delta_offset + 0x14, 0x00000000,
+                     0x1729F25A},
+    BuiltinPatchWord{Service::Nx2OotTime::Version113Hook.hook_offset, 0x1E201828,
+                     Service::Nx2OotTime::Version113Hook.hook_instruction},
 };
 
 constexpr std::array BUILTIN_PATCHES{
@@ -90,10 +105,21 @@ constexpr std::array BUILTIN_PATCHES{
         .name = "Real-time speed (built-in)",
         .title_id = Common::GameIds::OcarinaOfTimeProgramId,
         .module = "main",
-        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .build_id = Service::Nx2OotTime::LaunchHook.build_id,
         .words = OCARINA_REAL_TIME,
     },
+    BuiltinPatch{
+        .name = "Real-time speed (built-in)",
+        .title_id = Common::GameIds::OcarinaOfTimeProgramId,
+        .module = "main",
+        .build_id = Service::Nx2OotTime::Version113Hook.build_id,
+        .words = OCARINA_REAL_TIME_113,
+    },
 };
+
+bool IsSamePatch(const BuiltinPatch& a, const BuiltinPatch& b) {
+    return a.name == b.name && a.title_id == b.title_id && a.module == b.module;
+}
 
 enum class TitleVersionFormat : u8 {
     ThreeElements,
@@ -507,8 +533,12 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             continue;
         }
         if (patch.build_id != build_id) {
-            LOG_INFO(Loader, "    - Skipping \"{}\": build id {} is not {}", patch.name, build_id,
-                     patch.build_id);
+            if (std::ranges::none_of(BUILTIN_PATCHES, [&](const BuiltinPatch& other) {
+                    return IsSamePatch(patch, other) && other.build_id == build_id;
+                })) {
+                LOG_INFO(Loader, "    - Skipping \"{}\": build id {} is not {}", patch.name,
+                         build_id, patch.build_id);
+            }
             continue;
         }
         const auto word_at = [](const std::vector<u8>& data, size_t offset) -> std::optional<u32> {
@@ -1023,7 +1053,10 @@ std::vector<Patch> PatchManager::GetPatches(
     }
 
     for (const auto& patch : BUILTIN_PATCHES) {
-        if (patch.title_id != title_id) {
+        if (patch.title_id != title_id ||
+            &patch != &*std::ranges::find_if(BUILTIN_PATCHES, [&](const BuiltinPatch& other) {
+                return IsSamePatch(patch, other);
+            })) {
             continue;
         }
         const auto patch_disabled =

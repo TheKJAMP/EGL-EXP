@@ -62,6 +62,7 @@ public:
     static_assert(sizeof(FastDispatchEntry) == 0x10);
     static constexpr u64 fast_dispatch_table_mask = 0xFFFFF0;
     static constexpr size_t fast_dispatch_table_size = 0x100000;
+    static constexpr int fast_dispatch_table_fold_shift = 10;
 
     void ClearFastDispatchTable();
     void GenMemory128Accessors();
@@ -114,6 +115,9 @@ public:
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
+    void EmitUnlinkedExit(const IR::LocationDescriptor& target_desc);
+    void EmitLinkedExit(const IR::LocationDescriptor& target_desc, PatchKind kind);
+    void EmitLinkJump(PatchKind kind, CodePtr record, CodePtr target_code_ptr);
 
     const A64::UserConfig conf;
     RegAlloc reg_alloc;

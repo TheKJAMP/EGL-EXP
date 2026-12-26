@@ -227,6 +227,7 @@ These have no other page. Names, accepted values and defaults come from the sour
 | `EGLANTINE_EXPERIMENTAL_STATIC_VERTEX_REPACK` | `1` forces on, `0` forces off | Static vertex repacking. When unset, the device's stride alignment decides. |
 | `EDEN_VK_COMPUTE_BIND_CACHE` | On; `0` disables | Skips repeated compute pipeline binds. |
 | `EDEN_NX2_NO_DESCRIPTOR_BUFFER` | Presence | Disables `VK_EXT_descriptor_buffer`. |
+| `EDEN_NX2_NV_GEOMETRY_PASSTHROUGH` | On; `0` disables | Uses `VK_NV_geometry_shader_passthrough` and `VK_NV_viewport_array2`. `0` lowers those shaders to plain geometry stages, as on other vendors. |
 | `EDEN_NX2_VRAM_LIMIT_MIB` | MiB | Limits the device-local memory the renderer sees. |
 
 ### CPU, threads and timing
@@ -234,7 +235,7 @@ These have no other page. Names, accepted values and defaults come from the sour
 | Variable | Values | Effect |
 | --- | --- | --- |
 | `EDEN_HYBRID_CORES` | `0` disables | Thread placement on hybrid processors (Windows). |
-| `EDEN_NX2_REPLAY_CORE` | On; `0` disables | In Mario Kart World on hybrid processors with at least six performance cores (Windows), reserves one performance core for the VTX-HLE replay thread and runs command encoding on the efficiency cores. |
+| `EDEN_NX2_REPLAY_CORE` | On; `0` disables | On hybrid processors with at least six performance cores (Windows), reserves one performance core for the VTX-HLE replay thread, keeps every thread without a placement of its own off it, and runs command encoding on the efficiency cores. |
 | `EDEN_NX2_CNTFRQ` | Hz | Forces the guest counter frequency. |
 | `EDEN_NX2_CNTPCT_PAUSE` | `1` on, `0` off | Pauses the host in guest counter spin loops. On by default with SMT. |
 | `EDEN_NX2_INLINE_CNTPCT` | On; `0` disables | Reads the guest counter inline in JIT code. |
@@ -427,11 +428,11 @@ VTX-HLE runs the graphics API of a game directly. Some of these defaults depend 
 | `EDEN_NX2_NVN_ASYNC_SUBMIT` | On; `0` disables | Submits command buffers to the driver from a helper thread. |
 | `EDEN_NX2_NVN_ASYNC_RELEASE` | On; `0` disables | Releases finished resources on a helper thread. |
 | `EDEN_NX2_NVN_EXPAND_HELPERS` | `0` to `8` | Helper threads that expand command lists with the submitting thread. By default a quarter of the hardware threads, at most three. |
-| `EDEN_NX2_NVN_EARLY_IDLE_US` | Microseconds, `2000` by default; `0` disables | In Mario Kart World, how much recording time passes before work is submitted early when the GPU has finished everything handed to it. |
+| `EDEN_NX2_NVN_EARLY_IDLE_US` | Microseconds, `500` by default; `0` disables | How much recording time passes before work is submitted early when the GPU has finished everything handed to it. |
 | `EDEN_NX2_NVN_SPARSE_SHARE` | `1` on, `0` off | Shares sparse memory. On by default for Mario Kart World. |
 | `EDEN_NX2_NVN_UBO_SNAPSHOT` | `0` off, `2` CPU writes only, anything else strict | Copies uniform data at record time. Strict by default for Ocarina of Time and Mario Kart World, off elsewhere. |
 | `EDEN_NX2_NVN_BC7_QUALITY` | One digit | Quality of GPU BC7 encoding; an invalid value uses the default. |
-| `EDEN_NX2_NVN_SMART_BC1`, `EDEN_NX2_NVN_SMART_BC45` | On; `0` disables | Parts of `EDEN_NX2_NVN_SMART_BC`: BC1 for opaque textures, BC4 and BC5 for one and two channels. |
+| `EDEN_NX2_NVN_SMART_BC1`, `EDEN_NX2_NVN_SMART_BC45`, `EDEN_NX2_NVN_SMART_BC7` | On; `0` disables | Parts of `EDEN_NX2_NVN_SMART_BC`: BC1 for opaque textures, BC4 and BC5 for one and two channels, BC7 for fine single-level textures. |
 | `EDEN_NX2_NVN_BC_REFINE` | Off; any value except `0` enables | Refines smart BC encoding. |
 | `EDEN_NX2_NVN_BINDLESS_PRIME_MB` | MB, default `128` | Textures prepared ahead for bindless use. |
 | `EDEN_NX2_NVN_NO_ASTC_GPU`, `EDEN_NX2_NVN_NO_UNTILE_GPU`, `EDEN_NX2_NVN_NO_HOST_IMPORT` | Off; any value except `0` enables | Turns off GPU ASTC decoding, GPU untiling, or host memory import. |

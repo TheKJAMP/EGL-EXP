@@ -71,6 +71,7 @@ struct ShaderRecord {
     u64 program_hash{};
     u32 flags{};
     u32 attributes_read{};
+    u64 input_types{};
     u32 outputs_written{};
     std::array<u32, 3> workgroup_size{};
     u32 shared_memory_size{};

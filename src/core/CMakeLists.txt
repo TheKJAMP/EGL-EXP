@@ -446,6 +446,7 @@ add_library(core STATIC
     hle/nvn/bridge.cpp
     hle/nvn/bridge.h
     hle/nvn/config.h
+    hle/nvn/direct_calls.h
     hle/nvn/dynsym.cpp
     hle/nvn/dynsym.h
     hle/nvn/function_table.cpp

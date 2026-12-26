@@ -21,6 +21,9 @@ sl::DLSSMode ModeFor(const Request& r) {
     if (ratio >= 0.99f) {
         return sl::DLSSMode::eDLAA;
     }
+    if (r.dynamic_resolution && ratio >= 0.5f) {
+        return sl::DLSSMode::eMaxQuality;
+    }
     if (ratio >= 0.65f) {
         return sl::DLSSMode::eMaxQuality;
     }
@@ -116,7 +119,8 @@ bool Evaluate(VkCommandBuffer cmd, const Request& r) {
     options.performancePreset = preset;
     options.ultraPerformancePreset = preset;
     options.ultraQualityPreset = preset;
-    if (const sl::Result result = set_options(viewport, options); result != sl::Result::eOk) {
+    if (const sl::Result result = set_options(viewport, options);
+        result != sl::Result::eOk && result != sl::Result::eWarnOutOfVRAM) {
         LOG_ERROR(Render_Vulkan, "[nvn] Streamline rejected the DLSS options (result {})",
                   static_cast<int>(result));
         return false;
@@ -185,7 +189,7 @@ bool Evaluate(VkCommandBuffer cmd, const Request& r) {
     }
     const sl::Result result = api.evaluate_feature(sl::kFeatureDLSS, *frame, inputs, count,
                                                    reinterpret_cast<sl::CommandBuffer*>(cmd));
-    if (result != sl::Result::eOk) {
+    if (result != sl::Result::eOk && result != sl::Result::eWarnOutOfVRAM) {
         LOG_ERROR(Render_Vulkan, "[nvn] NVIDIA DLSS evaluation failed (Streamline result {})",
                   static_cast<int>(result));
         return false;

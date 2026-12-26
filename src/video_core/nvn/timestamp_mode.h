@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
@@ -65,6 +66,13 @@ private:
     std::map<u64, u64> intervals;
 };
 
+struct FrameReportSummary {
+    u64 elapsed_ns{};
+    u64 idle_ns{};
+    u64 reported_ns{};
+    u64 reports{};
+};
+
 class FrameReportClock {
 public:
     [[nodiscard]] u64 Map(u64 guest_ns, Settings::GpuClock clock,
@@ -77,22 +85,36 @@ public:
         const u64 elapsed = (std::max)(guest_ns, *origin) - *origin;
         const u64 busy = elapsed - (std::min)(elapsed, idle);
         if (clock == Settings::GpuClock::Normal) {
-            return idle == 0 ? guest_ns : *origin + busy;
+            return Note(idle == 0 ? guest_ns : *origin + busy, elapsed, elapsed - busy);
         }
         last = (std::max)(last, *origin + busy / Tegra::AmpereClockDivisor(clock));
-        return last;
+        return Note(last, elapsed, elapsed - busy);
     }
 
     void NoteGpuSpan(u64 begin_ns, u64 end_ns) {
         busy_spans.Add(begin_ns, end_ns);
     }
 
-    void EndFrame() {
+    FrameReportSummary EndFrame() {
         origin.reset();
         gpu_origin.reset();
+        return std::exchange(frame, {});
     }
 
 private:
+    u64 Note(u64 reported, u64 elapsed, u64 idle) {
+        if (frame.reports++ == 0) {
+            first_reported = reported;
+        }
+        frame.elapsed_ns = (std::max)(frame.elapsed_ns, elapsed);
+        frame.idle_ns = (std::max)(frame.idle_ns, idle);
+        frame.reported_ns =
+            (std::max)(frame.reported_ns, (std::max)(reported, first_reported) - first_reported);
+        return reported;
+    }
+
+    FrameReportSummary frame;
+    u64 first_reported{};
     GpuBusyTimeline busy_spans;
     std::optional<u64> origin;
     std::optional<u64> gpu_origin;

@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <span>
 #include <vector>
 #include <atomic>
@@ -168,7 +171,8 @@ public:
     static constexpr u32 SIZE = 64;
     static constexpr u64 SAMPLES_PER_DRAW = u64{SIZE} * SIZE;
 
-    EngineRig(HeadlessVulkan& vulkan_, bool conditional_rendering)
+    EngineRig(HeadlessVulkan& vulkan_, bool conditional_rendering,
+              std::function<bool(u64)> wait_completed = [](u64) { return true; })
         : vulkan{vulkan_}, device{*vulkan_.device} {
         holder.vma = device.CreateThreadSafeAllocator();
         allocator = std::make_unique<Vulkan::MemoryAllocator>(device, holder.vma);
@@ -183,7 +187,7 @@ public:
             [this](const std::function<void(Vulkan::vk::CommandBuffer)>& record) {
                 Immediate(record);
             },
-            [](u64) { return true; }, conditional_rendering, true);
+            std::move(wait_completed), conditional_rendering, true);
         MakeTarget();
     }
 
@@ -589,6 +593,67 @@ TEST_CASE("NVN indirect: a counter batch knows which report bytes are still to b
     CHECK_FALSE(batch.Writes(&pool_a, 0x100, 8));
 }
 
+TEST_CASE("NVN indirect: a report written again keeps the place of its first write", "[nvn]") {
+    using Vulkan::Nvn::CounterBatch;
+    CounterBatch batch;
+    const int pools[2]{};
+    for (u64 round = 0; round < 3; ++round) {
+        for (u64 i = 0; i < 100; ++i) {
+            batch.AddReport(VK_NULL_HANDLE, i * 16, &pools[0]);
+        }
+        batch.AddReport(VK_NULL_HANDLE, 40 * 16 + 4, &pools[0]);
+        batch.AddReport(VK_NULL_HANDLE, 0x4000, &pools[1]);
+        CHECK_FALSE(batch.Writes(&pools[0], 40 * 16, 8, 40));
+        CHECK(batch.Writes(&pools[0], 40 * 16, 8, 41));
+        CHECK_FALSE(batch.Writes(&pools[0], 40 * 16 + 8, 4, 100));
+        CHECK(batch.Writes(&pools[0], 40 * 16 + 8, 4, 101));
+        CHECK(batch.Writes(&pools[0], 40 * 16 + 11, 1));
+        CHECK_FALSE(batch.Writes(&pools[0], 40 * 16 + 12, 4));
+        CHECK_FALSE(batch.Writes(&pools[1], 40 * 16, 8));
+        CHECK(batch.Writes(&pools[1], 0x4000, 8));
+        CHECK_FALSE(batch.Writes(&pools[1], 0x4000, 8, 101));
+        batch.Clear();
+        CHECK_FALSE(batch.Writes(&pools[0], 40 * 16, 8));
+    }
+}
+
+TEST_CASE("NVN indirect: a counter batch answers like a scan of its reports", "[nvn]") {
+    using Vulkan::Nvn::CounterBatch;
+    static constexpr u64 SIZES[]{0, 1, 4, 8, 24, 256, 4096, 0x100000};
+    CounterBatch batch;
+    const int pools[4]{};
+    std::mt19937 random{11};
+    const auto pick = [&](u64 limit) { return u64{random()} % limit; };
+    size_t wrong = 0;
+    size_t hits = 0;
+    size_t misses = 0;
+    for (u32 round = 0; round < 48; ++round) {
+        const u64 count = 1 + pick(round % 4 == 0 ? 1500 : 60);
+        const u64 span = round % 3 == 0 ? 0x400 : 0x10000;
+        const bool unaligned = round % 8 == 7;
+        for (u64 i = 0; i < count; ++i) {
+            const u64 offset = unaligned ? pick(span) : pick(span / 4) * 4;
+            batch.AddReport(VK_NULL_HANDLE, offset, &pools[pick(3)]);
+            const void* const pool = &pools[pick(4)];
+            const u64 begin = pick(8) == 0 ? ~u64{0} - pick(16) : pick(span + 64);
+            const u64 size = SIZES[pick(std::size(SIZES))];
+            const size_t limit = pick(2) == 0 ? ~size_t{0} : static_cast<size_t>(pick(count + 2));
+            bool expected = false;
+            for (size_t r = 0; r < (std::min)(limit, batch.reports.size()); ++r) {
+                const CounterBatch::Report& report = batch.reports[r];
+                expected |= report.pool == pool && report.offset < begin + size &&
+                            begin < report.offset + sizeof(u64);
+            }
+            wrong += batch.Writes(pool, begin, size, limit) != expected ? 1 : 0;
+            ++(expected ? hits : misses);
+        }
+        batch.Clear();
+    }
+    CHECK(wrong == 0);
+    CHECK(hits > 1000);
+    CHECK(misses > 1000);
+}
+
 TEST_CASE("NVN indirect: in-pass occlusion queries resolve to cumulative reports", "[nvn]") {
     auto vulkan = MakeHeadlessVulkan();
     if (!vulkan) {
@@ -757,6 +822,91 @@ TEST_CASE("NVN counters: resolve areas come from a ring reused oldest first", "[
     CHECK(ring.Allocate(4, 16, wait) == 0);
     REQUIRE(waits.size() == 1);
     CHECK((waits[0] == std::pair<u64, u32>{3, 0}));
+}
+
+TEST_CASE("NVN counters: three frames of 8192 conditions take slots without a wait", "[nvn]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    std::vector<u64> waits;
+    EngineRig rig{*vulkan, true, [&](u64 seq) {
+                      waits.push_back(seq);
+                      return true;
+                  }};
+    CounterEngine& engine = *rig.engine;
+    constexpr u32 BATCH = CounterEngine::MAX_CONDITION_BATCH;
+    constexpr u32 PER_SEQ = 8192 / BATCH;
+    const u32 first = engine.AllocateSlots(1, BATCH);
+    for (u64 seq = 1; seq <= 3; ++seq) {
+        for (u32 i = seq == 1 ? 1 : 0; i < PER_SEQ; ++i) {
+            void(engine.AllocateSlots(seq, BATCH));
+        }
+    }
+    CHECK(waits.empty());
+    while (engine.SlotsAllocated() < CounterEngine::SLOT_COUNT) {
+        void(engine.AllocateSlots(4, BATCH));
+    }
+    CHECK(waits.empty());
+    CHECK(engine.AllocateSlots(5, BATCH) == first);
+    CHECK(waits == std::vector<u64>{1});
+    void(engine.AllocateSlots(5, BATCH));
+    CHECK(waits == std::vector<u64>{1});
+    CHECK(engine.Stats().slot_waits.load() == 1);
+}
+
+TEST_CASE("NVN counters: a slot whose wait timed out is waited for again", "[nvn]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    u32 waits = 0;
+    EngineRig rig{*vulkan, true, [&](u64) {
+                      ++waits;
+                      return false;
+                  }};
+    CounterEngine& engine = *rig.engine;
+    while (engine.SlotsAllocated() < CounterEngine::SLOT_COUNT) {
+        void(engine.AllocateSlots(1, CounterEngine::MAX_CONDITION_BATCH));
+    }
+    void(engine.AllocateSlot(2));
+    void(engine.AllocateSlot(2));
+    CHECK(waits == 2);
+}
+
+TEST_CASE("NVN counters: the timestamps of a query block are read with one call", "[nvn]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    EngineRig rig{*vulkan, true};
+    CounterEngine& engine = *rig.engine;
+    constexpr u32 REPORTS = 2 * CounterEngine::BLOCK_QUERIES + 5;
+    constexpr u64 UNSET = ~u64{0};
+    std::vector<u64> reports(REPORTS * 2, UNSET);
+    CounterFlight flight;
+    rig.Immediate([&](Vulkan::vk::CommandBuffer cmd) {
+        for (u32 i = 0; i < REPORTS; ++i) {
+            Vulkan::Nvn::TimestampReport report;
+            report.host = reinterpret_cast<u8*>(&reports[i * 2]);
+            engine.WriteTimestamp(cmd, flight, false, std::move(report));
+        }
+    });
+    REQUIRE(flight.blocks.size() == 3);
+    VideoCommon::Nvn::FrameReportClock report_clock;
+    engine.Complete(&flight, nullptr, nullptr, report_clock);
+    for (u32 i = 0; i < REPORTS; ++i) {
+        INFO("report " << i);
+        CHECK(reports[i * 2] == UNSET);
+        CHECK(reports[i * 2 + 1] != UNSET);
+        if (i != 0) {
+            CHECK(reports[i * 2 + 1] >= reports[i * 2 - 1]);
+        }
+    }
+    CHECK(flight.timestamps.empty());
+    CHECK(flight.blocks.empty());
+    const u64 reads = engine.Stats().timestamp_reads.load();
+    CHECK((reads == 0 || reads == 3));
 }
 
 TEST_CASE("NVN indirect: a render condition compares the 64-bit counters of a report pair",

@@ -474,6 +474,7 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::AssembleGraphics(
         const StageArtifact* const fragment = stages[STAGE_FRAGMENT];
         pipeline->viewport_count = viewport_count;
         pipeline->attributes_read = vertex != nullptr ? vertex->record->attributes_read : 0;
+        pipeline->input_types = vertex != nullptr ? vertex->record->input_types : 0;
         pipeline->color_outputs_written =
             fragment != nullptr ? fragment->record->outputs_written : 0;
         pipeline->dynamic_vertex_input = !mesh && vertex_input_mode == VertexInputMode::Dynamic;
@@ -594,7 +595,8 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::AssembleGraphics(
 }
 
 std::shared_ptr<ComputePipeline> PipelineCache::Impl::AssembleCompute(
-    const StageArtifact& stage, const VC::ComputeDriverLayout& compute_layout) {
+    const StageArtifact& stage, const VC::ComputeDriverLayout& compute_layout,
+    bool wait_for_other) {
     try {
         auto pipeline = std::make_shared<ComputePipeline>();
         const std::array<const StageArtifact*, 1> single{&stage};
@@ -602,6 +604,18 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::AssembleCompute(
         const std::shared_ptr<const SharedPipelineLayout> layout =
             CreateLayoutObjects(pipeline->descriptors, true, VK_SHADER_STAGE_COMPUTE_BIT);
         const Disk::ShaderRecord& record = *stage.record;
+        const auto claim_start = std::chrono::steady_clock::now();
+        const auto claim = compute_claims.Take(record.id, wait_for_other);
+        if (claim.Outcome() == ComputeClaims::Result::Busy) {
+            return nullptr;
+        }
+        if (claim.Outcome() == ComputeClaims::Result::Joined) {
+            ++stat_compute_joined;
+            stat_compute_joined_ns += static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - claim_start)
+                    .count());
+        }
         vk::ShaderModule shader_module;
         const VkResult status = BuildShader(device, record.spirv, shader_module);
         if (status != VK_SUCCESS) {

@@ -16,6 +16,7 @@
 
 #include <openssl/evp.h>
 
+#include "common/frame_stats.h"
 #include "common/hex_util.h"
 #include "core/core.h"
 #include "core/det_mode.h"
@@ -48,6 +49,7 @@ Result IStorage::Read(
     R_UNLESS(length >= 0, FileSys::ResultInvalidSize);
     R_UNLESS(offset >= 0, FileSys::ResultInvalidOffset);
 
+    const Common::FrameStats::Scope read_stall{Common::FrameStats::Cause::FileRead};
     static const s64 override_mbps = [] {
         const char* value = std::getenv("EDEN_NX2_FS_READ_MBPS");
         return value ? static_cast<s64>(std::strtoll(value, nullptr, 10)) : s64{-1};

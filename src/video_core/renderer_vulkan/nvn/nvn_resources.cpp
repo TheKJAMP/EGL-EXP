@@ -1422,6 +1422,9 @@ void Context::Impl::DestroyNow(u64 serial) {
                 static_cast<void>(owner_queue);
                 draw->ForgetGpuWrites(pool->address, pool->size);
             }
+            if (sparse_pages) {
+                sparse_pages->DropParked(pool->address, pool->size, GpuContentLoss::PoolGone);
+            }
         }
         {
             std::scoped_lock backing_lock{backing_mutex};

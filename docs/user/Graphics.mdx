@@ -42,7 +42,7 @@ Anti-aliasing (FXAA or SMAA) and **Post-Processing Shaders** work on both graphi
 Frame generation also works on both graphics paths. On NVN (VTX-HLE) it starts a moment after you turn it on, while its shaders compile; LSFG needs your own `Lossless.dll` as on the emulated GPU path. **Dump Optical Flow** only works on the emulated GPU path.
 
 :::note
-NVIDIA DLSS is a separate option that can replace a game's DLSS, anti-aliasing, or upscaling path. It needs NVIDIA's Streamline loader and DLSS files; Eglantine does not ship those files. The current UI describes support for The Legend of Zelda: Ocarina of Time. DLAA is one of its quality choices. Frame generation is separate and offers Lossless Scaling (LSFG) or built-in optical-flow interpolation.
+NVIDIA DLSS is a separate option that can replace a game's DLSS, anti-aliasing, or upscaling path. It needs NVIDIA's Streamline loader and DLSS files; Eglantine does not ship those files. The first time you start a game on an RTX card, Eglantine asks once whether to use DLSS; if you say yes, it shows NVIDIA's licence, downloads any missing files from NVIDIA, and turns the option on. The current UI describes support for The Legend of Zelda: Ocarina of Time. DLAA is one of its quality choices. Frame generation is separate and offers Lossless Scaling (LSFG) or built-in optical-flow interpolation.
 
 **DLSS Replacement** chooses what runs in place of a game's own DLSS network: **Auto** (the game's network when it can run, otherwise AMD FSR 3.1), **Game's own DLSS**, **AMD FSR** (FSR 3.1, with FSR 1 or a bilinear copy as fallback), **Bilinear**, **NVIDIA DLSS**, or **NVIDIA DLAA**. It applies globally to all titles and takes effect at the next game start.
 :::

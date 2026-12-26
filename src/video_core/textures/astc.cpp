@@ -1870,7 +1870,7 @@ void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, 
         }
     };
 
-    constexpr u64 INLINE_TEXELS = 32 * 32;
+    constexpr u64 INLINE_TEXELS = 72 * 72;
     const u64 texels = static_cast<u64>(rows) * cols * block_width * block_height;
     if (!parallel || (depth == 1 && texels <= INLINE_TEXELS)) {
         for (u32 z = 0; z < depth; ++z) {

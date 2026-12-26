@@ -110,6 +110,7 @@ public:
     }
 
     T* Allocate() {
+        auto object = std::make_unique<T>();
         std::lock_guard lock{mutex};
         u32 index;
         if (!free_slots.empty()) {
@@ -129,10 +130,9 @@ public:
             chunks[chunk_index].store(chunk, std::memory_order_release);
         }
         Slot& slot = chunk->slots[index % CHUNK_SLOTS];
-        T* object = new T;
         object->serial = MakeSerial(kind, slot.generation.load(), index);
-        slot.object.store(object, std::memory_order_release);
-        return object;
+        slot.object.store(object.get(), std::memory_order_release);
+        return object.release();
     }
 
     [[nodiscard]] T* Get(u64 serial) const {
@@ -167,6 +167,7 @@ public:
     }
 
     void Free(u64 serial) {
+        std::vector<std::unique_ptr<T>> expired;
         std::lock_guard lifetime{live_locks[serial % live_locks.size()]};
         std::lock_guard lock{mutex};
         const u32 index = static_cast<u32>(serial);
@@ -200,8 +201,9 @@ public:
         graveyard.push_back(object);
         if (graveyard.size() > GRAVEYARD_LIMIT) {
             const size_t half = graveyard.size() / 2;
+            expired.reserve(half);
             for (size_t i = 0; i < half; ++i) {
-                delete graveyard[i];
+                expired.emplace_back(graveyard[i]);
             }
             graveyard.erase(graveyard.begin(), graveyard.begin() + half);
         }
@@ -708,9 +710,15 @@ struct Recorder::Impl {
     };
     static constexpr u64 BUFFER_SPAN_CHUNK_SHIFT = 20;
     static constexpr u64 BUFFER_SPAN_LARGE_LIMIT = u64{16} << 20;
-    Common::SlimSharedMutex buffer_spans_mutex;
-    std::unordered_map<u64, std::unordered_map<u64, BufferSpan>> buffer_span_chunks;
-    std::unordered_map<u64, BufferSpan> buffer_spans_large;
+    struct alignas(64) BufferSpanShard {
+        Common::SlimSharedMutex mutex;
+        std::unordered_map<u64, std::unordered_map<u64, BufferSpan>> chunks;
+        std::unordered_map<u64, BufferSpan> large;
+    };
+    std::array<BufferSpanShard, 16> buffer_span_shards;
+    [[nodiscard]] BufferSpanShard& SpanShardOf(u64 serial) {
+        return buffer_span_shards[static_cast<u32>(serial) % buffer_span_shards.size()];
+    }
     [[nodiscard]] u32 BufferBytesFrom(u64 address);
     void AddBufferSpan(u64 begin, u64 end, u64 serial);
     void RemoveBufferSpan(u64 begin, u64 end, u64 serial);

@@ -265,6 +265,15 @@ public:
         jit_state.exclusive_state = 0;
     }
 
+    bool DropPredictedReturn() {
+        const u32 top = (jit_state.rsb_ptr - 1) & A64JitState::RSB_PTR_MASK;
+        if (jit_state.GetUniqueHash() != jit_state.rsb_location_descriptors[top]) {
+            return false;
+        }
+        jit_state.rsb_ptr = top;
+        return true;
+    }
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -278,7 +287,7 @@ public:
         if (emitter.GetBasicBlock(descriptor)) {
             return true;
         }
-        if (block_of_code.SpaceRemaining() < block_of_code.GetTotalCodeSize() / 2 ||
+        if (block_of_code.IsHalfFull() ||
             !block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE)) {
             return false;
         }
@@ -379,7 +388,7 @@ private:
         if (conf.compile_origin_diagnostics) {
             NoteCompileOrigin(arch_descriptor, instance_id);
             const std::size_t used_mib =
-                (block_of_code.GetTotalCodeSize() - block_of_code.SpaceRemaining()) >> 20;
+                block_of_code.SpaceUsed() >> 20;
             if (used_mib >= next_usage_log_mib) {
                 next_usage_log_mib = used_mib + 16;
                 LOG_INFO(Core_ARM, "JIT instance {} code cache: {} MiB used", instance_id, used_mib);
@@ -560,6 +569,10 @@ void Jit::SetPstate(u32 value) {
 
 void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
+}
+
+bool Jit::DropPredictedReturn() {
+    return impl->DropPredictedReturn();
 }
 
 bool Jit::IsExecuting() const {

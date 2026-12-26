@@ -16,7 +16,8 @@
 - Present and scaling: `src/core/hle/nvn/present_pacing.h`,
   `src/video_core/renderer_vulkan/nvn/nvn_screenshot.*`,
   `nvn_present_chain.*`, `nvn_rescale.*`, `nvn_upscale.cpp`, `nvn_fsr3_gpu.*`,
-  `nvn_game_dlss.*`, `nvn_viewport.h`, `nvn_draw_probe.cpp`
+  `nvn_game_dlss.*`, `nvn_camera_motion.*`, `nvn_viewport.h`,
+  `nvn_draw_probe.cpp`
 - Debug, profile and discovery: `nvn_debug.*`, `nvn_debug_capture.*`,
   `nvn_debug_requests.cpp`, `nvn_draw_debug.cpp`, `nvn_draw_log.cpp`,
   `nvn_diag_textures.*`, `nvn_discovery_writer.*`, `nvn_gpu_profile.*`,
@@ -90,6 +91,14 @@ feature. Pure state/planning/layout tests run on CPU.
   empty rectangle rejection, NDSR sRGB decode against a CPU linearization
   reference and the movie tensor network upscale. GPU cases use the shared
   fixture and skip without a Vulkan device.
+- `src/tests/nvn/camera_motion.cpp`: `[nvn][camera_motion]` jitter, history
+  and previous positions of the camera motion used by replaced upscalers.
+- `src/tests/nvn/condition_lookahead.cpp`: `[nvn]` look-ahead for render
+  conditions: waits, large writes, record limits and malformed records.
+- `src/tests/nvn/handle_storage_memo.cpp`: `[nvn]` per-draw memo of resolved
+  handle tables and draw plan entries.
+- `src/tests/nvn/pending_write_index.cpp`: `[nvn]` pending GPU write index,
+  written words and small pending writes, compared with a plain list.
 - `src/tests/nvn/frame_gen.cpp`: `[nvn][frame-gen]` and `[nvn]`. Frame
   generation support gate, type names, warning dedup, storage gating and the
   `PresentFrameGen` attach/process/submit/no-op generation contract. The GPU

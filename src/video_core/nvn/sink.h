@@ -141,6 +141,7 @@ struct Submission {
     ~Submission();
 
     u64 seq{};
+    u64 completed_seq{};
     u32 queue{};
     bool may_wait_sync{true};
     std::vector<std::vector<u64>> lists;

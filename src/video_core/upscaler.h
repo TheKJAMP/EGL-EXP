@@ -298,8 +298,22 @@ struct HlePassPrecedence {
     return view_of != 0 ? view_of : serial;
 }
 
+inline constexpr std::uint32_t REPLACEMENT_DLSS_COLOUR = 1;
+
+struct DlssColour {
+    bool hdr;
+    bool auto_exposure;
+};
+
+[[nodiscard]] constexpr DlssColour DescribeDlssColour(std::uint32_t replacement_mode, bool hdr,
+                                                      bool auto_exposure,
+                                                      bool has_exposure) noexcept {
+    return {.hdr = hdr || replacement_mode != 0,
+            .auto_exposure = auto_exposure || replacement_mode == 1 || (hdr && !has_exposure)};
+}
+
 struct ComputeChainEntry {
-    std::array<std::uint64_t, 4> written{};
+    std::array<std::uint64_t, 8> written{};
     std::array<std::uint64_t, 8> sampled{};
 };
 

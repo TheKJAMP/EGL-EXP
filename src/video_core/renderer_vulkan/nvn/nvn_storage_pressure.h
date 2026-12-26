@@ -26,6 +26,20 @@ struct StoragePressure {
     return {used > threshold ? used - threshold : 0, hard};
 }
 
+[[nodiscard]] constexpr u64 SpillReturnCredit(u64 budget, u64 occupied) {
+    constexpr u64 MAX_CREDIT = u64{64} << 20;
+    const u64 limit = budget - (budget * 15) / 100 - budget / 32;
+    return occupied < limit ? (std::min)(limit - occupied, MAX_CREDIT) : 0;
+}
+
+[[nodiscard]] constexpr u64 AllocationShortfall(u64 budget, u64 occupied, u64 bytes) {
+    if (budget == 0) {
+        return 0;
+    }
+    const u64 available = budget - (std::min)(budget, occupied);
+    return bytes > available ? (std::min)(bytes - available, bytes) : 0;
+}
+
 struct StorageTrimPlan {
     u64 target{};
     u64 budget_target{};
@@ -35,10 +49,16 @@ struct StorageTrimPlan {
 
     static constexpr u64 FULL_RECYCLE_BUDGET = u64{256} << 20;
     u64 recycle_budget{FULL_RECYCLE_BUDGET};
+    bool superseded_only{};
 
     static constexpr u64 MIN_IDLE = 16;
     static constexpr u64 PRESSURE_IDLE = 60;
     static constexpr u64 BUDGET_IDLE = 180;
+    static constexpr u64 HARD_TARGET_IDLE = 4;
+
+    [[nodiscard]] constexpr u64 SupersededTargetIdle() const {
+        return hard ? HARD_TARGET_IDLE : pressure ? MIN_IDLE : PRESSURE_IDLE;
+    }
 
     [[nodiscard]] constexpr bool DeferRebuiltTarget(u64 now, u64 demoted, u64 idle) const {
         return !hard && demoted <= now && now - demoted < BUDGET_IDLE * 4 &&
@@ -77,7 +97,7 @@ struct StorageTrimPlan {
                                    ? (std::min)({device_budget / 128, cache_budget / 64, u64{64} << 20})
                                    : StorageTrimPlan::FULL_RECYCLE_BUDGET;
     return {target, budget_target, working_set_target, pressure.hard, pressure.excess != 0,
-            recycle_budget};
+            recycle_budget, false};
 }
 
 }

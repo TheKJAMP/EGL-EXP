@@ -42,6 +42,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_alias_gpu.h"
 #include "video_core/renderer_vulkan/nvn/nvn_fsr3_gpu.h"
 #include "video_core/renderer_vulkan/nvn/nvn_astc_gpu.h"
+#include "video_core/renderer_vulkan/nvn/nvn_camera_motion.h"
 #include "video_core/renderer_vulkan/nvn/nvn_bc_encode.h"
 #include "video_core/renderer_vulkan/nvn/nvn_scaled_copy.h"
 #include "video_core/renderer_vulkan/nvn/nvn_mesh_indirect.h"
@@ -57,6 +58,8 @@
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_profile.h"
 #include "video_core/renderer_vulkan/nvn/nvn_frame_gen.h"
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
+#include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
+#include "video_core/renderer_vulkan/nvn/nvn_pending_write_index.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pool_mirror.h"
 #include "video_core/renderer_vulkan/nvn/nvn_present_chain.h"
 #include "video_core/renderer_vulkan/nvn/nvn_screenshot.h"
@@ -65,6 +68,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_storage_pressure.h"
 #include "video_core/renderer_vulkan/nvn/nvn_texture_layout.h"
 #include "video_core/renderer_vulkan/nvn/nvn_uniform_snapshot.h"
+#include "video_core/renderer_vulkan/nvn/nvn_untile_staging.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/buffer_cache/raw_coverage.h"
@@ -270,6 +274,10 @@ struct Pool {
         }
         return nullptr;
     }
+    [[nodiscard]] bool SharesGuestMemory() const noexcept {
+        return backing == Backing::Imported ||
+               (backing == Backing::Mirror && !split_runs.empty());
+    }
     [[nodiscard]] bool HasPendingMirrorWrite(u64 offset, u64 range_size) {
         if (range_size == 0) {
             return false;
@@ -359,6 +367,7 @@ struct Storage : std::enable_shared_from_this<Storage> {
     }
     bool image_failed{false};
     bool device_local{true};
+    bool released_superseded{false};
     bool force_upload{false};
     u64 last_used_seq{0};
     u64 last_used_present{0};
@@ -418,6 +427,8 @@ struct Storage : std::enable_shared_from_this<Storage> {
     u32 consecutive_rt_frames{0};
     u64 last_full_clear_frame{0};
     u64 trim_checked_gen{~u64{0}};
+    u64 superseded_gen{~u64{0}};
+    u64 superseded_seq{0};
     const u8* guest_pointer{};
     bool guest_pointer_resolved{false};
     bool cached{false};
@@ -432,9 +443,16 @@ struct Storage : std::enable_shared_from_this<Storage> {
     Tegra::Texture::ASTC::Channels standin_class{Tegra::Texture::ASTC::Channels::Rgba};
 };
 
-inline AstcStandin SmartFilterFor(const Storage& s, AstcStandin standin) {
+inline AstcStandin SmartFilterFor(const Storage& s, AstcStandin standin, const SmartBc& smart) {
     if (s.extent.width < 4 || s.extent.height < 4) {
         return AstcStandin::Bc3;
+    }
+    if (smart.bc7 && s.levels == 1 &&
+        (standin == AstcStandin::Bc1 || standin == AstcStandin::Bc3)) {
+        const BlockInfo block = FormatBlockInfo(s.desc.format);
+        if (block.width * block.height < 64) {
+            return AstcStandin::Bc7;
+        }
     }
     return standin;
 }
@@ -545,6 +563,13 @@ struct InFlight {
     std::unique_ptr<GpuSpanFlight> gpu_spans;
     std::unique_ptr<GpuProf::Flight> gpu_prof;
     std::unique_ptr<BcUploadTimes> bc_times;
+    struct MovieNetworkTimes {
+        vk::QueryPool pool;
+        double period{1.0};
+        u64 mask{~u64{0}};
+        bool ended{};
+    };
+    std::unique_ptr<MovieNetworkTimes> movie_times;
 
     struct Capture {
         vk::Buffer buffer;
@@ -788,6 +813,9 @@ struct Context::Impl {
     std::unique_ptr<Fsr3Gpu> fsr3_gpu;
     std::unordered_map<u32, Fsr3Gpu::Viewport> game_fsr3;
     bool game_fsr3_failed{};
+    CameraMotion camera_motion;
+    std::unique_ptr<CameraMotionPass> camera_motion_pass;
+    bool camera_motion_failed{};
     std::vector<VideoCore::Upscaler::Rect> game_dlss_outputs;
     bool ndsr_upscaled_since_present{};
     bool dlss_upscaled_since_present{};
@@ -807,6 +835,8 @@ struct Context::Impl {
     std::vector<vk::CommandPool> segment_command_pools;
 
     std::atomic<VC::GuestMemory*> guest{nullptr};
+    std::atomic<u32> background_guest_reads{0};
+    [[nodiscard]] bool ReadGuestInBackground(u64 address, u8* destination, size_t size);
     std::atomic<u32> device_window_origin{0};
     std::atomic<u32> device_depth_mode{0};
 
@@ -863,6 +893,31 @@ struct Context::Impl {
         std::atomic<u64> storages_superseded_evicted{};
         std::atomic<u64> storages_aged_evicted{};
         std::atomic<u64> storages_pressure_evicted{};
+        std::atomic<u64> storages_pinned_released{};
+        std::atomic<u64> storage_trim_capped{};
+        std::atomic<u64> allocation_reclaimed_bytes{};
+        std::atomic<u64> storages_returned_to_device{};
+        std::atomic<u64> storages_taken_over{};
+        std::atomic<u64> images_allocated{};
+        std::atomic<u64> spare_images_freed{};
+        std::atomic<u64> images_too_large_to_spare{};
+        std::atomic<u64> spare_image_bytes{};
+        std::atomic<u64> targets_new_shape{};
+        std::atomic<u64> targets_new_place{};
+        std::atomic<u64> targets_same_place{};
+        std::atomic<u64> render_size{};
+        std::atomic<u64> render_size_changes{};
+        std::atomic<u64> reported_frames{};
+        std::atomic<u64> reported_frames_slow{};
+        std::atomic<u64> reported_span_ns{};
+        std::atomic<u64> reported_idle_ns{};
+        std::atomic<u64> reported_gpu_ns{};
+        std::atomic<u64> storage_gpu_bytes{};
+        std::atomic<u64> storage_gpu_pinned_bytes{};
+        std::atomic<u64> storage_gpu_unnamed_bytes{};
+        std::atomic<u64> storage_spilled_count{};
+        std::atomic<u64> storage_spilled_bytes{};
+        std::atomic<u64> device_peak_bytes{};
         std::atomic<u64> storage_trim_pressure_passes{};
         std::atomic<u64> storage_cache_bytes{};
         std::atomic<u64> alias_transfers{};
@@ -933,6 +988,7 @@ struct Context::Impl {
         std::atomic<u64> raw_global_ranges_dropped{};
         std::atomic<u64> raw_global_rebuilds{};
         std::atomic<u64> mesh_task_draws{};
+        std::atomic<u64> draw_records{};
     } stats;
 
     std::mutex state_mutex;
@@ -1024,6 +1080,7 @@ struct Context::Impl {
     std::condition_variable wait_cv;
     std::thread replay_thread;
     std::thread complete_thread;
+    void ReleaseFlight(InFlight& flight, bool gpu_complete);
     std::thread loss_report_thread;
 
     std::mutex free_commands_mutex;
@@ -1034,7 +1091,7 @@ struct Context::Impl {
     static constexpr u64 STAGING_CHUNK = u64{8} << 20;
     std::mutex staging_cache_mutex;
     std::array<vk::Buffer, 12> staging_cache;
-    std::array<vk::Buffer, 2> large_staging_cache;
+    LargeStagingCache<vk::Buffer> large_staging_cache;
     [[nodiscard]] vk::Buffer AcquireStaging(u64 size);
     std::mutex download_cache_mutex;
     std::array<vk::Buffer, 6> download_cache;
@@ -1058,12 +1115,12 @@ struct Context::Impl {
     u64 sparse_prepare_epoch{0};
     std::optional<bool> mkw_bc3_atlas_supported;
     bool MkwBc3AtlasSupported();
-    bool mkw_coalesce_early_submit{};
+    bool coalesce_early_submit{};
     VkSemaphore last_replay_submit_semaphore{VK_NULL_HANDLE};
     u64 last_replay_submit_value{};
     bool async_submit{true};
     bool async_release{true};
-    u64 early_idle_us{2000};
+    u64 early_idle_us{500};
     bool gpu_idle_seen{};
     std::chrono::steady_clock::time_point gpu_idle_polled{};
     [[nodiscard]] bool ReplayGpuIdle(std::chrono::steady_clock::time_point now);
@@ -1142,8 +1199,11 @@ struct Context::Impl {
     size_t pending_inline{};
     u64 pending_pruned_done{~u64{0}};
     bool pending_prune_due{false};
-    std::unordered_map<u64, std::vector<u32>> pending_blocks;
-    std::vector<u32> pending_wide;
+    PendingWriteIndex pending_index;
+    SmallPendingWrites pending_small;
+    u64 pending_inline_begin{};
+    u64 pending_inline_end{};
+    void DropPendingInlineBytes(u64 begin, u64 end);
     bool noting_inline_pool_write{false};
     void IndexPendingPoolWrite(u32 index, bool add);
     void PushPendingPoolWrite(PendingPoolWrite&& write);
@@ -1280,11 +1340,24 @@ struct Context::Impl {
     RecycledImages recycled_images;
     std::map<ImageRecycleKey, std::deque<RecycledImages::iterator>> image_recycle_pool;
     u64 image_recycle_bytes{};
+    static constexpr VkImageUsageFlags TARGET_USAGE =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    std::map<ImageRecycleKey, std::vector<std::weak_ptr<Storage>>> superseded_images;
+    u64 superseded_images_next_present{};
+    using TargetShape = std::tuple<VkFormat, u32, u32, u32, u32, u32, VkSampleCountFlagBits>;
+    std::map<TargetShape, std::set<std::pair<u64, u64>>> target_places;
+    size_t target_place_count{};
     u64 storage_cache_budget{0};
     u64 trim_floor_bytes{0};
     u64 trim_next_present{0};
     u64 trim_demote_present{~u64{0}};
     u64 trim_hard_next_present{0};
+    u64 trim_superseded_next_present{0};
+    u64 trim_unnamed_cursor{0};
+    u64 trim_named_cursor{0};
+    bool trim_superseded_pending{};
+    u64 allocation_reclaim_present{~u64{0}};
+    u32 allocation_reclaim_passes{};
     u64 census_next_present{0};
     bool trim_legacy{false};
     bool trim_budget_pending{};
@@ -1299,6 +1372,9 @@ struct Context::Impl {
     u32 trim_seen_allocator_pressure{};
     u64 trim_allocator_next_present{};
     u64 trim_slack_credit_resume_present{};
+    u64 spill_return_credit{};
+    u64 spill_return_present{};
+    u64 storage_use_next_present{};
     std::unordered_map<u64, VC::TextureHolder> texture_holders;
     u64 texture_holders_present{0};
     std::array<std::atomic<u64>, VC::TEXTURE_HOLDER_KINDS> holder_storages{};
@@ -1307,6 +1383,7 @@ struct Context::Impl {
     [[nodiscard]] std::unordered_map<const Storage*, VC::TextureHolder> StorageHolders() const;
     void NoteTextureHoldersNow(VC::TextureHolderReport& report);
     std::shared_ptr<SparsePagePool> sparse_pages;
+    u32 mkw_height_refill_lines{};
     std::set<u64> sparse_virtual_pools;
     struct SparseUser {
         u64 serial;
@@ -1386,6 +1463,7 @@ struct Context::Impl {
     void MirrorInvalidateAll();
     void ReleaseVramMirror(Pool& pool);
     std::vector<Pool*> vram_mirrored;
+    std::vector<Pool*> vram_storage_mirrored;
     struct PrefetchMirrorGroup {
         MirrorPrefetchMask pending;
         std::array<Pool*, MirrorPrefetchMask::Capacity> pools{};
@@ -1519,6 +1597,9 @@ struct Context::Impl {
     u64 bc_window_first_present{};
     void CompleteBcTimes(const BcUploadTimes& times);
     void LogBcTimeWindow(u64 present);
+    MovieNetwork movie_network;
+    bool movie_network_time_logged{};
+    void CompleteMovieNetworkTimes(const InFlight::MovieNetworkTimes& times);
     bool untile_gpu_enabled{false};
     std::unique_ptr<UntileGpu> untile_gpu;
     std::future<std::unique_ptr<UntileGpu>> untile_gpu_future;
@@ -1674,6 +1755,10 @@ struct Context::Impl {
     }
 
     [[nodiscard]] vk::Image TakeRecycledImage(const VkImageCreateInfo& info);
+    [[nodiscard]] vk::Image TakeSupersededImage(const Storage& s);
+    [[nodiscard]] ImageRecycleKey RecycleKeyOf(const Storage& s) const;
+    void RemoveStorageSpan(const Storage& s);
+    void NoteNewTarget(const Storage& s);
     void RecycleImage(Storage& s, u64 capacity);
     void TrimRecycledImages(u64 capacity, u64 presents);
     void ClearRecycledImages();
@@ -1740,8 +1825,17 @@ struct Context::Impl {
     void UncacheStorage(Storage& storage);
     void TrimStorageCache(bool at_present = false, u64 retire_seq = 0);
     bool TrimResidentImages(const StorageTrimPlan& plan, bool at_present, u64 retire_seq);
+    void ReclaimForImage(const Storage& s);
+    u64 ReclaimSuperseded(u64 needed);
     [[nodiscard]] bool StorageSuperseded(const Storage& s) const;
     [[nodiscard]] static bool CanRestoreFrom(const Storage& source, const Storage& target);
+    [[nodiscard]] static bool SharesTexels(const Storage& source, const Storage& target);
+    [[nodiscard]] bool PinnedTargetReleasable(const Storage& s) const;
+    [[nodiscard]] bool PinnedTargetSuperseded(const Storage& s) const;
+    [[nodiscard]] bool PinnedReadsDone(Storage& s, u64 received_seq) const;
+    [[nodiscard]] bool ShouldReturnToDevice(const Storage& s) const;
+    void NoteReturnedToDevice(const Storage& s);
+    void NoteStorageUse();
     void LogStorageCensus();
     void EvictPoolStorages(u64 pool_serial);
     [[nodiscard]] std::string DescribeUnresolved(u64 address, u64 size) const;

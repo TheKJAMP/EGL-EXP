@@ -395,6 +395,7 @@ void MergeRanges(std::vector<Range>& ranges) {
 
 void UniformSnapshotShared::Reset(UniformSnapshotMode mode_) {
     std::scoped_lock lock{mutex};
+    forget_epoch.fetch_add(1, std::memory_order_release);
     written.clear();
     mode.store(mode_, std::memory_order_relaxed);
 }
@@ -426,6 +427,7 @@ void UniformSnapshotShared::NoteGpuWrite(u64 begin, u64 end) {
 
 void UniformSnapshotShared::Forget(u64 begin, u64 end) {
     std::scoped_lock lock{mutex};
+    forget_epoch.fetch_add(1, std::memory_order_release);
     std::vector<std::pair<u64, u64>> keep;
     auto it = written.upper_bound(begin);
     if (it != written.begin()) {

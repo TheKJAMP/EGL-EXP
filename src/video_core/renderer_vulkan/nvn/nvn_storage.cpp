@@ -703,7 +703,8 @@ void Context::Impl::ChooseSmartStandin(Storage& s) {
                                                     VideoCore::Surface::IsPixelFormatSRGB(
                                                         s.host.pixel_format) ||
                                                         s.standin_srgb_view,
-                                                    smart_bc)));
+                                                    smart_bc),
+                                 smart_bc));
 }
 
 void Context::Impl::SetStandin(Storage& s, AstcStandin standin) {
@@ -763,26 +764,19 @@ vk::Image Context::Impl::TakeRecycledImage(const VkImageCreateInfo& info) {
     }
     auto image = std::move(node->image);
     image_recycle_bytes -= node->vram_bytes;
+    stats.spare_image_bytes.store(image_recycle_bytes, std::memory_order_relaxed);
     recycled_images.erase(node);
     stats.storages_recycled.fetch_add(1, std::memory_order_relaxed);
     return image;
 }
 
-void Context::Impl::RecycleImage(Storage& s, u64 capacity) {
-    const u64 limit = capacity < StorageTrimPlan::FULL_RECYCLE_BUDGET ? capacity / 32 : capacity / 2;
-    if (!s.image || s.sparse || !s.vram_bytes || s.vram_bytes > limit) {
-        return;
-    }
-    const u64 bytes = s.image.GetMemoryBlock().size;
-    if (bytes == 0 || bytes > limit) {
-        return;
-    }
+Context::Impl::ImageRecycleKey Context::Impl::RecycleKeyOf(const Storage& s) const {
     const u32 view_format_count =
         (s.view_format_count != 0 && device.IsKhrImageFormatListSupported()) ? s.view_format_count
                                                                              : 0;
     const std::array<VkFormat, 2> view_formats =
         view_format_count != 0 ? s.view_formats : std::array<VkFormat, 2>{};
-    const ImageRecycleKey key{
+    return {
         .flags = s.create_flags,
         .type = s.type,
         .format = s.host.format,
@@ -796,6 +790,128 @@ void Context::Impl::RecycleImage(Storage& s, u64 capacity) {
         .view_format_count = view_format_count,
         .view_formats = view_formats,
     };
+}
+
+vk::Image Context::Impl::TakeSupersededImage(const Storage& s) {
+    constexpr u64 REFRESH_PRESENTS = 4;
+    constexpr size_t MAX_TESTS = 8;
+    if (trim_legacy || trim_device_excess == 0) {
+        superseded_images.clear();
+        superseded_images_next_present = 0;
+        return {};
+    }
+    if (!s.cached || s.sparse || (s.usage & TARGET_USAGE) == 0) {
+        return {};
+    }
+    const u64 presents = stats.presents.load(std::memory_order_relaxed);
+    const u64 done_seq = completed_seq.load(std::memory_order_acquire);
+    const auto unused = [&](const Storage& c) {
+        return c.cached && c.image && c.device_local && !c.sparse && !c.scaled &&
+               c.scale_owner == nullptr && c.origin == StorageOrigin::Gpu &&
+               (c.usage & TARGET_USAGE) != 0 && c.bindless_active_count == 0 &&
+               c.linear_writeback_seq == 0 && c.views.expired() && !c.InUseAfter(done_seq) &&
+               presents >= c.last_used_present &&
+               presents - c.last_used_present >= StorageTrimPlan::MIN_IDLE;
+    };
+    if (presents >= superseded_images_next_present) {
+        superseded_images_next_present = presents + REFRESH_PRESENTS;
+        superseded_images.clear();
+        for (size_t i = 0; i < resident_count; ++i) {
+            const auto& candidate = storage_entries[i]->second;
+            if (candidate.use_count() == 1 && unused(*candidate)) {
+                superseded_images[RecycleKeyOf(*candidate)].push_back(candidate);
+            }
+        }
+    }
+    const auto found = superseded_images.find(RecycleKeyOf(s));
+    if (found == superseded_images.end()) {
+        return {};
+    }
+    auto& candidates = found->second;
+    for (size_t tests = 0; tests < MAX_TESTS && !candidates.empty();) {
+        const auto candidate = candidates.back().lock();
+        candidates.pop_back();
+        if (!candidate || candidate.use_count() != 2 || !unused(*candidate)) {
+            continue;
+        }
+        const auto index = storage_index.find(candidate->pool_serial);
+        if (index == storage_index.end() ||
+            candidate->trim_checked_gen == index->second.write_gen) {
+            continue;
+        }
+        ++tests;
+        if (!StorageSuperseded(*candidate)) {
+            candidate->trim_checked_gen = index->second.write_gen;
+            continue;
+        }
+        const auto entry = storage_entries[candidate->cache_slot];
+        UncacheStorage(*candidate);
+        RemoveStorageSpan(*candidate);
+        auto image = std::move(candidate->image);
+        storage_cache.erase(entry);
+        stats.storages_evicted.fetch_add(1, std::memory_order_relaxed);
+        stats.storages_superseded_evicted.fetch_add(1, std::memory_order_relaxed);
+        stats.storages_taken_over.fetch_add(1, std::memory_order_relaxed);
+        return image;
+    }
+    return {};
+}
+
+void Context::Impl::RemoveStorageSpan(const Storage& s) {
+    const auto index = storage_index.find(s.pool_serial);
+    if (index == storage_index.end()) {
+        return;
+    }
+    const auto range = index->second.spans.equal_range(s.pool_offset);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second == &s) {
+            index->second.spans.erase(it);
+            break;
+        }
+    }
+}
+
+void Context::Impl::NoteNewTarget(const Storage& s) {
+    constexpr size_t MAX_PLACES = 32768;
+    if (!s.cached || s.sparse || (s.usage & TARGET_USAGE) == 0) {
+        return;
+    }
+    if (target_place_count >= MAX_PLACES) {
+        target_places.clear();
+        target_place_count = 0;
+    }
+    const auto [shape, new_shape] = target_places.try_emplace(
+        TargetShape{s.host.format, s.extent.width, s.extent.height, s.extent.depth, s.levels,
+                    s.layers, s.samples});
+    const bool new_place = shape->second.emplace(s.pool_serial, s.pool_offset).second;
+    target_place_count += new_place ? 1 : 0;
+    auto& counter = new_shape   ? stats.targets_new_shape
+                    : new_place ? stats.targets_new_place
+                                : stats.targets_same_place;
+    counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Context::Impl::RecycleImage(Storage& s, u64 capacity) {
+    const bool target = (s.usage & TARGET_USAGE) != 0;
+    const u64 limit = capacity >= StorageTrimPlan::FULL_RECYCLE_BUDGET ? capacity / 2
+                      : target                                         ? capacity / 4
+                                                                       : capacity / 32;
+    if (!s.image || s.sparse || !s.vram_bytes) {
+        return;
+    }
+    if (s.vram_bytes > limit) {
+        stats.images_too_large_to_spare.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (!s.device_local && target) {
+        return;
+    }
+    const u64 bytes = s.image.GetMemoryBlock().size;
+    if (bytes == 0 || bytes > limit) {
+        stats.images_too_large_to_spare.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const ImageRecycleKey key = RecycleKeyOf(s);
     const u64 presents = stats.presents.load(std::memory_order_relaxed);
     const auto node = recycled_images.insert(recycled_images.end(), RecycledImage{
         .key = key,
@@ -818,6 +934,7 @@ void Context::Impl::TrimRecycledImages(u64 capacity, u64 presents) {
             (presents < oldest.present || presents - oldest.present < max_age)) {
             break;
         }
+        stats.spare_images_freed.fetch_add(1, std::memory_order_relaxed);
         auto it = image_recycle_pool.find(oldest.key);
         DEBUG_ASSERT(it != image_recycle_pool.end() && it->second.front() == recycled_images.begin());
         it->second.pop_front();
@@ -827,12 +944,14 @@ void Context::Impl::TrimRecycledImages(u64 capacity, u64 presents) {
         image_recycle_bytes -= oldest.vram_bytes;
         recycled_images.pop_front();
     }
+    stats.spare_image_bytes.store(image_recycle_bytes, std::memory_order_relaxed);
 }
 
 void Context::Impl::ClearRecycledImages() {
     image_recycle_pool.clear();
     recycled_images.clear();
     image_recycle_bytes = 0;
+    stats.spare_image_bytes.store(0, std::memory_order_relaxed);
 }
 
 bool Context::Impl::EnsureImage(Storage& s) {
@@ -900,7 +1019,14 @@ bool Context::Impl::EnsureImage(Storage& s) {
         }
         s.image = TakeRecycledImage(image_info);
         if (!s.image) {
+            s.image = TakeSupersededImage(s);
+        }
+        if (!s.image) {
+            create_stall.reset();
+            ReclaimForImage(s);
+            create_stall.emplace(Common::FrameStats::Cause::ImageCreate);
             s.image = allocator->CreateImage(image_info, false, AllocationKind::StorageImage);
+            stats.images_allocated.fetch_add(1, std::memory_order_relaxed);
         }
         ++s.image_gen;
     } catch (const vk::Exception& exception) {
@@ -924,7 +1050,9 @@ bool Context::Impl::EnsureImage(Storage& s) {
     NoteBindlessStorageChanged(s);
     s.last_used_present = stats.presents.load(std::memory_order_relaxed);
     stats.storages_created.fetch_add(1, std::memory_order_relaxed);
+    NoteNewTarget(s);
     s.device_local = s.image.IsDeviceLocal();
+    s.released_superseded = false;
     if (!s.sparse && s.image && s.image.IsUnbacked()) {
         s.vram_bytes = 0;
     }
@@ -1392,6 +1520,9 @@ bool Context::Impl::SparseShareEnabled() {
 void Context::Impl::NotifySparseWrite(u64 address, u64 size) {
     if (size == 0 || size > ~u64{0} - address) {
         return;
+    }
+    if (sparse_pages) {
+        sparse_pages->DropParked(address, size);
     }
     if (sparse_users_dirty) {
         sparse_physical_users.clear();
@@ -1954,6 +2085,117 @@ bool Context::Impl::StorageSuperseded(const Storage& s) const {
     return RangesCover(covers, begin, end);
 }
 
+bool Context::Impl::PinnedTargetReleasable(const Storage& s) const {
+    if (s.origin != StorageOrigin::Gpu || s.scaled || s.scale_owner != nullptr || s.sparse ||
+        s.linear_writeback_seq != 0) {
+        return false;
+    }
+    const auto pool = pools.find(s.pool_serial);
+    return pool != pools.end() && pool->second &&
+           (pool->second->IsVirtual() || (pool->second->flags & PoolFlag::CpuNoAccess) != 0);
+}
+
+bool Context::Impl::PinnedTargetSuperseded(const Storage& s) const {
+    thread_local std::vector<std::pair<u64, u64>> covers;
+    covers.clear();
+    const auto index_it = storage_index.find(s.pool_serial);
+    if (s.origin != StorageOrigin::Gpu || s.gpu_write_gen == 0 || !s.image || s.sparse ||
+        s.scaled || s.samples != VK_SAMPLE_COUNT_1_BIT || s.layout.size == 0 ||
+        index_it == storage_index.end()) {
+        return false;
+    }
+    const auto& index = index_it->second;
+    const u64 begin = s.pool_offset;
+    const u64 end = begin + s.layout.size;
+    const u64 known_gen = (std::max)(s.gpu_write_gen, s.sync_gen);
+    for (auto it = index.images.lower_bound(index.ScanFrom(begin));
+         it != index.images.end() && it->first < end; ++it) {
+        const Storage& other = *it->second;
+        const u64 other_end = it->first + other.layout.size;
+        if (&other == &s || other_end <= begin || (!other.image && !other.HasNewerTwin()) ||
+            other.sparse || other.samples != VK_SAMPLE_COUNT_1_BIT ||
+            other.origin != StorageOrigin::Gpu || other.gpu_write_gen <= known_gen) {
+            continue;
+        }
+        const u64 reader = reinterpret_cast<u64>(&s);
+        const u64 writer = reinterpret_cast<u64>(&other);
+        if (alias_logged.contains({reader, writer}) ||
+            alias_logged.contains({writer, reader})) {
+            continue;
+        }
+        if (SharesTexels(other, s)) {
+            return false;
+        }
+        covers.emplace_back((std::max)(begin, it->first), (std::min)(end, other_end));
+    }
+    return RangesCover(covers, begin, end);
+}
+
+bool Context::Impl::PinnedReadsDone(Storage& s, u64 received_seq) const {
+    const u64 contents = (std::max)(s.gpu_write_gen, s.sync_gen);
+    if (s.superseded_gen != contents) {
+        s.superseded_gen = contents;
+        s.superseded_seq = received_seq;
+    }
+    return s.superseded_seq <= completed_seq.load(std::memory_order_acquire);
+}
+
+bool Context::Impl::ShouldReturnToDevice(const Storage& s) const {
+    if (s.device_local || !s.image || !s.cached || s.sparse || s.scaled ||
+        s.scale_owner != nullptr || s.vram_bytes == 0 || s.vram_bytes > spill_return_credit ||
+        stats.presents.load(std::memory_order_relaxed) < spill_return_present) {
+        return false;
+    }
+    constexpr VkImageUsageFlags COPY_USAGE =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return !s.contents_valid || ((s.usage & COPY_USAGE) == COPY_USAGE &&
+                                 s.current_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+}
+
+void Context::Impl::NoteReturnedToDevice(const Storage& s) {
+    constexpr u64 RETRY_PRESENTS = 600;
+    if (s.image && s.device_local) {
+        spill_return_credit -= (std::min)(spill_return_credit, s.vram_bytes);
+        stats.storages_returned_to_device.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    spill_return_credit = 0;
+    spill_return_present = stats.presents.load(std::memory_order_relaxed) + RETRY_PRESENTS;
+}
+
+void Context::Impl::NoteStorageUse() {
+    u64 gpu_bytes = 0;
+    u64 pinned_bytes = 0;
+    u64 unnamed_bytes = 0;
+    u64 spilled = 0;
+    u64 spilled_bytes = 0;
+    for (size_t i = 0; i < resident_count; ++i) {
+        const auto& storage = storage_entries[i]->second;
+        if (!storage->image || storage->sparse) {
+            continue;
+        }
+        if (!storage->device_local) {
+            ++spilled;
+            spilled_bytes += storage->vram_bytes;
+        }
+        if (storage->origin != StorageOrigin::Gpu) {
+            continue;
+        }
+        gpu_bytes += storage->vram_bytes;
+        if (storage->bindless_active_count != 0) {
+            pinned_bytes += storage->vram_bytes;
+        }
+        if (storage.use_count() == 1) {
+            unnamed_bytes += storage->vram_bytes;
+        }
+    }
+    stats.storage_gpu_bytes.store(gpu_bytes, std::memory_order_relaxed);
+    stats.storage_gpu_pinned_bytes.store(pinned_bytes, std::memory_order_relaxed);
+    stats.storage_gpu_unnamed_bytes.store(unnamed_bytes, std::memory_order_relaxed);
+    stats.storage_spilled_count.store(spilled, std::memory_order_relaxed);
+    stats.storage_spilled_bytes.store(spilled_bytes, std::memory_order_relaxed);
+}
+
 void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
     constexpr u64 PASS_INTERVAL_PRESENTS = 120;
     constexpr u64 DEMOTE_INTERVAL_PRESENTS = 8;
@@ -1963,6 +2205,14 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
     const u64 presents = stats.presents.load(std::memory_order_relaxed);
     const bool over_budget = storage_cache_bytes > storage_cache_budget;
     std::optional<Device::DeviceMemoryPressure> memory;
+    bool superseded_only = false;
+    const auto pressure = [&](const Device::DeviceMemoryPressure& snapshot) {
+        const u64 slack = presents >= trim_slack_credit_resume_present
+                              ? snapshot.replay_allocator_slack
+                              : 0;
+        const u64 reserve = limited_amd_vram ? (std::min)(snapshot.budget / 12, u64{512} << 20) : 0;
+        return MeasureStoragePressure(snapshot.budget - reserve, snapshot.occupied, slack);
+    };
     if (trim_legacy) {
         if (at_present || !over_budget ||
             (storage_cache_bytes < trim_floor_bytes && presents < trim_next_present)) {
@@ -1975,6 +2225,10 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
                                                            : StorageTrimPlan::BUDGET_IDLE);
         }
         HintColdUploadedGuestRanges(presents);
+        if (presents >= storage_use_next_present) {
+            storage_use_next_present = presents + PASS_INTERVAL_PRESENTS;
+            NoteStorageUse();
+        }
         const u64 strict_over_budget = spills.over_budget_count.load(std::memory_order_relaxed);
         const u32 allocator_pressure = allocator->MemoryPressureEvents();
         const bool allocation_pressure = allocator_pressure != trim_seen_allocator_pressure;
@@ -1990,6 +2244,11 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
         bool hard_pressure_due = false;
         if (presents >= trim_hard_next_present) {
             memory = device.GetDeviceMemoryPressure(vma);
+            spill_return_credit =
+                limited_amd_vram ? 0 : SpillReturnCredit(memory->budget, memory->occupied);
+            if (memory->occupied > stats.device_peak_bytes.load(std::memory_order_relaxed)) {
+                stats.device_peak_bytes.store(memory->occupied, std::memory_order_relaxed);
+            }
             if (memory->budget != 0 && memory->occupied > memory->budget) {
                 hard_pressure_due = true;
             } else {
@@ -1997,24 +2256,23 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
             }
         }
         const bool demotion_due = over_budget && presents >= trim_demote_present;
-        if (presents < trim_next_present && strict_over_budget == trim_seen_over_budget &&
-            !allocator_pressure_due && !hard_pressure_due && !demotion_due) {
-            return;
+        superseded_only = presents < trim_next_present &&
+                          strict_over_budget == trim_seen_over_budget && !allocator_pressure_due &&
+                          !hard_pressure_due && !demotion_due;
+        if (superseded_only) {
+            if (!memory || presents < trim_superseded_next_present ||
+                pressure(*memory).excess == 0) {
+                return;
+            }
+        } else {
+            trim_demote_present = ~u64{0};
+            trim_seen_over_budget = strict_over_budget;
         }
-        trim_demote_present = ~u64{0};
-        trim_seen_over_budget = strict_over_budget;
     } else if ((!over_budget && trim_device_excess == 0) ||
                (storage_cache_bytes < trim_floor_bytes && presents < trim_next_present)) {
         return;
     }
     trim_device_excess = 0;
-    const auto pressure = [&](const Device::DeviceMemoryPressure& snapshot) {
-        const u64 slack = presents >= trim_slack_credit_resume_present
-                              ? snapshot.replay_allocator_slack
-                              : 0;
-        const u64 reserve = limited_amd_vram ? (std::min)(snapshot.budget / 12, u64{512} << 20) : 0;
-        return MeasureStoragePressure(snapshot.budget - reserve, snapshot.occupied, slack);
-    };
     StoragePressure current_pressure{};
     if (!trim_legacy) {
         if (!memory) {
@@ -2035,6 +2293,10 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
     }
     auto plan = PlanStorageTrim(storage_cache_bytes, storage_cache_budget,
                                 memory ? memory->budget : 0, current_pressure);
+    if (superseded_only && !plan.pressure) {
+        return;
+    }
+    plan.superseded_only = superseded_only;
     if (!at_present && trim_budget_pending && !plan.pressure && presents < trim_next_present) {
         trim_floor_bytes = storage_cache_bytes + (std::max)(storage_cache_budget / 32, u64{1});
         return;
@@ -2047,6 +2309,16 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
     }
     TrimRecycledImages(plan.recycle_budget, presents);
     const bool incomplete = TrimResidentImages(plan, at_present, retire_seq);
+    if (at_present) {
+        trim_superseded_next_present =
+            presents + (trim_superseded_pending || (superseded_only && incomplete)
+                            ? SOFT_PRESSURE_INTERVAL_PRESENTS
+                            : StorageTrimPlan::MIN_IDLE);
+    }
+    if (superseded_only) {
+        stats.storage_cache_bytes.store(storage_cache_bytes, std::memory_order_relaxed);
+        return;
+    }
     if (!trim_legacy && !at_present && storage_cache_bytes > storage_cache_budget) {
         trim_demote_present = (std::min)(trim_demote_present, presents + DEMOTE_INTERVAL_PRESENTS);
     }
@@ -2066,8 +2338,59 @@ void Context::Impl::TrimStorageCache(bool at_present, u64 retire_seq) {
     stats.storage_cache_bytes.store(storage_cache_bytes, std::memory_order_relaxed);
 }
 
+void Context::Impl::ReclaimForImage(const Storage& s) {
+    constexpr u32 MAX_PASSES_PER_PRESENT = 4;
+    if (trim_legacy || trim_device_excess == 0 || !s.cached || s.vram_bytes == 0 ||
+        (s.usage & TARGET_USAGE) == 0 || s.HasNewerTwin()) {
+        return;
+    }
+    const u64 presents = stats.presents.load(std::memory_order_relaxed);
+    if (allocation_reclaim_present != presents) {
+        allocation_reclaim_present = presents;
+        allocation_reclaim_passes = 0;
+    }
+    if (allocation_reclaim_passes >= MAX_PASSES_PER_PRESENT) {
+        return;
+    }
+    const Common::FrameStats::Scope trim_stall{Common::FrameStats::Cause::ImageTrim};
+    const auto shortfall = [&] {
+        const auto memory = device.GetDeviceMemoryPressure(vma);
+        return AllocationShortfall(memory.budget, memory.occupied, s.vram_bytes);
+    };
+    if (shortfall() == 0) {
+        return;
+    }
+    ++allocation_reclaim_passes;
+    RetireCompleted();
+    if (const u64 needed = shortfall(); needed != 0 && ReclaimSuperseded(needed) == 0) {
+        allocation_reclaim_passes = MAX_PASSES_PER_PRESENT;
+    }
+}
+
+u64 Context::Impl::ReclaimSuperseded(u64 needed) {
+    const u64 spares = image_recycle_bytes;
+    if (spares != 0) {
+        TrimRecycledImages(spares - (std::min)(spares, needed),
+                           stats.presents.load(std::memory_order_relaxed));
+    }
+    u64 freed = spares - image_recycle_bytes;
+    if (freed < needed) {
+        const u64 cached = storage_cache_bytes;
+        TrimResidentImages({.target = cached - (std::min)(cached, needed - freed),
+                            .budget_target = storage_cache_budget / 10 * 9,
+                            .hard = true,
+                            .pressure = true,
+                            .superseded_only = true},
+                           false, 0);
+        freed += cached - storage_cache_bytes;
+    }
+    stats.allocation_reclaimed_bytes.fetch_add(freed, std::memory_order_relaxed);
+    return freed;
+}
+
 bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_present, u64 retire_seq) {
     constexpr size_t MAX_SUPERSEDED_TESTS = 1024;
+    constexpr size_t NAMED_SUPERSEDED_TESTS = 256;
     constexpr u64 DEMOTE_INTERVAL_PRESENTS = 8;
     const u64 presents = stats.presents.load(std::memory_order_relaxed);
     const u64 target = plan.target;
@@ -2078,15 +2401,13 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
                                          : BUDGET_OPS;
     size_t operations = 0;
     const bool trim_for_budget = storage_cache_bytes > target;
-    const bool trim_for_age = !trim_legacy && trim_age_presents != 0;
+    const bool trim_for_age = !trim_legacy && trim_age_presents != 0 && !plan.superseded_only;
     const auto aged = [&](const Storage& storage) {
         return presents >= storage.last_used_present &&
                presents - storage.last_used_present >= trim_age_presents;
     };
-    constexpr VkImageUsageFlags TARGET_USAGE =
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     constexpr u64 PRESSURE_KEEP_PRESENTS = 4;
-    const u64 keep_gpu_presents = limited_amd_vram && plan.pressure ? 16 : 60;
+    const u64 keep_gpu_presents = plan.SupersededTargetIdle();
     const bool can_demote = at_present && (trim_for_budget || plan.pressure);
     const u64 done_seq = completed_seq.load(std::memory_order_acquire);
     struct Candidate {
@@ -2125,13 +2446,17 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
         const auto it = storage_entries[slot];
         const auto& storage = it->second;
         const bool live = storage.use_count() > 1;
+        const bool pinned = storage->bindless_active_count != 0;
         if ((live && !can_demote) || storage->sparse || storage->InUseAfter(done_seq) ||
-            storage->bindless_active_count != 0 ||
+            (pinned && (!live || retire_seq == 0 || !PinnedTargetReleasable(*storage))) ||
             (!live && storage->scaled && (storage->scaled.use_count() > 1 ||
                                            storage->scaled->InUseAfter(done_seq)))) {
             continue;
         }
         const bool gpu = storage->origin == StorageOrigin::Gpu;
+        if (plan.superseded_only && !gpu) {
+            continue;
+        }
         if (at_present && plan.pressure && gpu && storage->scaled && storage->scaled->image &&
             storage->contents_valid && !storage->force_upload && storage->linear_writeback_seq == 0 &&
             idle_target(*storage) && idle_target(*storage->scaled)) {
@@ -2197,22 +2522,15 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
             stats.storages_pressure_evicted.fetch_add(1, std::memory_order_relaxed);
         }
         UncacheStorage(storage);
-        if (const auto index = storage_index.find(storage.pool_serial); index != storage_index.end()) {
-            auto range = index->second.spans.equal_range(storage.pool_offset);
-            for (auto s = range.first; s != range.second; ++s) {
-                if (s->second == &storage) {
-                    index->second.spans.erase(s);
-                    break;
-                }
-            }
-        }
+        RemoveStorageSpan(storage);
         stats.storages_evicted.fetch_add(1, std::memory_order_relaxed);
         if (reason == Reason::Superseded) {
             stats.storages_superseded_evicted.fetch_add(1, std::memory_order_relaxed);
         } else if (reason == Reason::Aged) {
             stats.storages_aged_evicted.fetch_add(1, std::memory_order_relaxed);
         }
-        if (!plan.pressure && !storage.sparse && storage.image &&
+        if ((!plan.pressure || (reason == Reason::Superseded && !plan.hard)) &&
+            !storage.sparse && storage.image &&
             it->second.use_count() == 1 &&
             !storage.InUseAfter(completed_seq.load(std::memory_order_acquire))) {
             RecycleImage(storage, plan.recycle_budget);
@@ -2221,6 +2539,7 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
         ++operations;
     };
     size_t tests = 0;
+    bool awaiting_reads = false;
     const auto superseded = [&](Storage& storage) -> std::optional<bool> {
         const auto index = storage_index.find(storage.pool_serial);
         const u64 gen = index != storage_index.end() ? index->second.write_gen : 0;
@@ -2228,7 +2547,15 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
             return std::nullopt;
         }
         ++tests;
-        if (StorageSuperseded(storage)) {
+        if (storage.bindless_active_count != 0) {
+            if (PinnedTargetSuperseded(storage)) {
+                if (PinnedReadsDone(storage, retire_seq)) {
+                    return true;
+                }
+                awaiting_reads = true;
+                return std::nullopt;
+            }
+        } else if (StorageSuperseded(storage)) {
             return true;
         }
         storage.trim_checked_gen = gen;
@@ -2239,12 +2566,31 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
                presents >= storage.last_used_present &&
                presents - storage.last_used_present < PRESSURE_KEEP_PRESENTS;
     };
-    std::sort(gpu_written.begin(), gpu_written.end(), by_age);
+    bool capped = false;
+    const auto sort_from = [&](std::vector<Candidate>& candidates, u64 cursor) {
+        std::sort(candidates.begin(), candidates.end(), by_age);
+        if (cursor != 0) {
+            std::rotate(candidates.begin(),
+                        std::find_if(candidates.begin(), candidates.end(),
+                                     [&](const Candidate& c) { return c.last_used > cursor; }),
+                        candidates.end());
+        }
+    };
+    const size_t unnamed_tests = live_gpu_demotable.empty() && cold_scaled.empty()
+                                     ? MAX_SUPERSEDED_TESTS
+                                     : MAX_SUPERSEDED_TESTS - NAMED_SUPERSEDED_TESTS;
+    sort_from(gpu_written, std::exchange(trim_unnamed_cursor, 0));
+    u64 last_tested = 0;
     for (Candidate& candidate : gpu_written) {
-        if (storage_cache_bytes <= target || tests >= MAX_SUPERSEDED_TESTS ||
-            operations >= max_ops) {
+        if (storage_cache_bytes <= target || operations >= max_ops) {
             break;
         }
+        if (tests >= unnamed_tests) {
+            trim_unnamed_cursor = last_tested;
+            capped = true;
+            break;
+        }
+        last_tested = candidate.last_used;
         const auto it = candidate.entry;
         if (!kept_recently_used(*it->second) && superseded(*it->second).value_or(false)) {
             evict(candidate, Reason::Superseded);
@@ -2275,10 +2621,13 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
                                                    : std::vector<vk::ImageView>{};
             const bool had_fb_view =
                 draw_resources && draw_resources->framebuffer_views_epoch != fb_epoch_before;
-            if (had_fb_view) {
+            const bool pinned = s.bindless_active_count != 0;
+            if (had_fb_view || pinned) {
                 auto old_image = std::make_shared<vk::Image>(std::move(s.image));
                 auto old_views = std::make_shared<std::vector<vk::ImageView>>(std::move(views));
-                const u64 after_seq = retire_seq != 0 ? retire_seq : s.last_used_seq;
+                const u64 after_seq = pinned ? (std::max)(retire_seq, s.last_used_seq)
+                                      : retire_seq != 0 ? retire_seq
+                                                        : s.last_used_seq;
                 retired.push_back({after_seq, [old_image, old_views]() mutable {
                                        old_views->clear();
                                        *old_image = vk::Image{};
@@ -2296,12 +2645,17 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
         };
         const auto demote_storage = [&](Storage& s, Release reason) {
             const bool native = bool(s.image);
+            if (reason == Release::Superseded && s.bindless_active_count != 0) {
+                s.released_superseded = true;
+                stats.storages_pinned_released.fetch_add(1, std::memory_order_relaxed);
+            }
             if (reason == Release::Superseded && s.scaled) {
                 detach(*s.scaled, false);
                 s.scale_state = Rescale::State::Native;
             }
             if (native) {
-                detach(s, reason == Release::Guest);
+                detach(s, reason == Release::Guest ||
+                              (reason == Release::Superseded && !plan.hard));
             }
             if (reason != Release::StaleNative) {
                 s.contents_valid = false;
@@ -2340,27 +2694,35 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
                 } else {
                     demote_storage(*storage, Release::Superseded);
                 }
-            } else if (storage_cache_bytes > target && storage->image && storage->HasNewerTwin()) {
+            } else if (!plan.superseded_only && storage_cache_bytes > target && storage->image &&
+                       storage->HasNewerTwin()) {
                 demote_storage(*storage, Release::StaleNative);
             }
         }
-        const auto reclaim_targets = [&](std::vector<Candidate>& candidates) {
+        const auto reclaim_targets = [&](std::vector<Candidate>& candidates, u64& cursor) {
             if (storage_cache_bytes <= target || operations >= max_ops) {
                 return;
             }
-            std::sort(candidates.begin(), candidates.end(), by_age);
+            sort_from(candidates, std::exchange(cursor, 0));
+            u64 last = 0;
             for (const Candidate& candidate : candidates) {
-                if (storage_cache_bytes <= target || tests >= MAX_SUPERSEDED_TESTS ||
-                    operations >= max_ops || demote_ops >= demote_limit) {
+                if (storage_cache_bytes <= target || operations >= max_ops ||
+                    demote_ops >= demote_limit) {
                     break;
                 }
+                if (tests >= MAX_SUPERSEDED_TESTS) {
+                    cursor = last;
+                    capped = true;
+                    break;
+                }
+                last = candidate.last_used;
                 Storage& storage = *candidate.entry->second;
                 if (superseded(storage).value_or(false)) {
                     demote_storage(storage, Release::Superseded);
                 }
             }
         };
-        reclaim_targets(live_gpu_demotable);
+        reclaim_targets(live_gpu_demotable, trim_named_cursor);
         std::sort(demotable.begin(), demotable.end(), by_age);
         for (size_t i = 0; i < demotable.size(); ++i) {
             const auto& candidate = demotable[i];
@@ -2373,7 +2735,10 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
             }
             demote_storage(*candidate.entry->second, Release::Guest);
         }
-        reclaim_targets(rebuilt_targets);
+        if (!plan.superseded_only) {
+            u64 rebuilt_cursor = 0;
+            reclaim_targets(rebuilt_targets, rebuilt_cursor);
+        }
         if (at_present && demote_ops >= demote_limit && storage_cache_bytes > storage_cache_budget) {
             trim_demote_present = presents + DEMOTE_INTERVAL_PRESENTS;
         }
@@ -2401,6 +2766,12 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
                 evict(candidate, Reason::Aged);
             }
         }
+    }
+    if (capped) {
+        stats.storage_trim_capped.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (at_present) {
+        trim_superseded_pending = (capped || awaiting_reads) && storage_cache_bytes > target;
     }
     if (storage_cache_bytes <= target) {
         trim_candidates.clear();

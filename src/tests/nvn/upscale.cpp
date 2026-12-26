@@ -24,6 +24,7 @@
 #include "video_core/nvn/shader/nvn_driver_layout.h"
 #include "video_core/nvn/shader/nvn_program_map.h"
 #include "video_core/nvn/sink.h"
+#include "video_core/renderer_vulkan/nvn/nvn_compute_chain.h"
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
 #include "video_core/upscaler.h"
 
@@ -497,6 +498,67 @@ TEST_CASE("NVN upscale: NDSR and compute chain rules pick the scene colour", "[n
     CHECK(VideoCore::Upscaler::FindNetworkColour(rejected, 11, is_colour) == 0);
 }
 
+TEST_CASE("NVN upscale: DLSS reads a replaced network's colour as HDR", "[nvn][upscale]") {
+    using VideoCore::Upscaler::DescribeDlssColour;
+    const auto standard =
+        DescribeDlssColour(VideoCore::Upscaler::REPLACEMENT_DLSS_COLOUR, false, false, false);
+    CHECK(standard.hdr);
+    CHECK(standard.auto_exposure);
+    const auto off = DescribeDlssColour(0, false, false, false);
+    CHECK_FALSE(off.hdr);
+    CHECK_FALSE(off.auto_exposure);
+    const auto fixed_exposure = DescribeDlssColour(2, false, false, false);
+    CHECK(fixed_exposure.hdr);
+    CHECK_FALSE(fixed_exposure.auto_exposure);
+    CHECK_FALSE(DescribeDlssColour(0, true, false, true).auto_exposure);
+    CHECK(DescribeDlssColour(0, true, false, false).auto_exposure);
+}
+
+TEST_CASE("NVN upscale: the compute chain ignores handles left by earlier programs",
+          "[nvn][upscale]") {
+    using namespace VideoCommon::Nvn;
+    constexpr u64 Scene = 5;
+    constexpr u64 Packed = 11;
+    constexpr u64 Weights = 7;
+    std::array<u64, 8> textures{21, 22, 23, Scene, 24, Weights, 25, 26};
+    std::array<u64, 8> images{31, Weights, Packed, Scene, 0, 0, 0, 0};
+    const auto binding = [](DescriptorKind kind, HandleSource source, u32 slot, bool written) {
+        DescriptorBinding result;
+        result.kind = kind;
+        result.texture.source = source;
+        result.texture.slot = slot;
+        result.is_written = written;
+        return result;
+    };
+    const auto entry_of = [&](const std::vector<DescriptorBinding>& bindings) {
+        return Vulkan::Nvn::ComputeChainEntryOf(
+            bindings, [&](const DescriptorBinding& used, u32) {
+                return used.kind == DescriptorKind::StorageImage ? images[used.texture.slot]
+                                                                 : textures[used.texture.slot];
+            });
+    };
+    const auto pack = entry_of({
+        binding(DescriptorKind::CombinedImageSampler, HandleSource::ComputeTexture, 3, false),
+        binding(DescriptorKind::CombinedImageSampler, HandleSource::ComputeTexture, 5, false),
+        binding(DescriptorKind::StorageImage, HandleSource::ComputeImage, 2, true),
+    });
+    CHECK(pack.sampled == std::array<u64, 8>{Scene, Weights});
+    CHECK(pack.written == std::array<u64, 8>{Packed});
+    const auto weights = entry_of({
+        binding(DescriptorKind::CombinedImageSampler, HandleSource::ComputeTexture, 4, false),
+        binding(DescriptorKind::StorageImage, HandleSource::ComputeImage, 1, true),
+        binding(DescriptorKind::StorageImage, HandleSource::ComputeImage, 3, false),
+    });
+    CHECK(weights.sampled == std::array<u64, 8>{24, Scene});
+    CHECK(weights.written == std::array<u64, 8>{Weights});
+    images[4] = 41;
+    const auto by_memory =
+        entry_of({binding(DescriptorKind::StorageImage, HandleSource::Program, 4, true)});
+    CHECK(by_memory.written == std::array<u64, 8>{41});
+    const std::array<VideoCore::Upscaler::ComputeChainEntry, 2> chain{pack, weights};
+    CHECK(VideoCore::Upscaler::FindNetworkColour(chain, Packed, [](u64) { return true; }) == Scene);
+}
+
 TEST_CASE("NVN upscale: EvaluateDlss copies an equal-size framebuffer exactly",
           "[nvn][upscale]") {
     auto vulkan = MakeHeadlessVulkan();
@@ -708,6 +770,75 @@ TEST_CASE("NVN upscale: an NDSR dispatch decodes sRGB into a linear output", "[n
     const Vulkan::Nvn::ContextStats stats = rig.context.Stats();
     CHECK(stats.ops_failed == 0);
     CHECK(stats.ops_unsupported == 0);
+}
+
+TEST_CASE("NVN upscale: a dispatch that does not write the network input leaves it the colour",
+          "[nvn][upscale]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    std::vector<u32> earlier_code;
+    SECTION("the translated program uses none of the bound handles") {
+        earlier_code = {0x0000794d, 0, 0x03800000, 0x000fea00};
+    }
+    SECTION("the program cannot be translated") {
+        earlier_code = {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff};
+    }
+    Rig rig{*vulkan};
+    rig.context.CreateTexture(MakeTexture(10, NVN_FORMAT_RGBA8, 8, 8, 0));
+    rig.context.CreateTexture(MakeTexture(11, NVN_FORMAT_RGBA8, 8, 8, 4_MiB));
+    rig.context.CreateTexture(MakeTexture(12, NVN_FORMAT_RGBA8, 8, 8, 8_MiB));
+    rig.context.CreateProgram(MakeProgram(ProgramSpec{
+        .serial = 99,
+        .threads = {8, 8, 1},
+        .textures = 1,
+        .images = 1,
+        .push_words = 8,
+        .code_words = earlier_code,
+    }));
+    rig.context.CreateProgram(MakeProgram(ProgramSpec{
+        .serial = 100,
+        .threads = {128, 1, 1},
+        .textures = 1,
+        .images = 2,
+        .push_words = 8,
+        .code_words = TensorSrgbDecodeCode(),
+    }));
+
+    constexpr u64 INPUT_ID = 1;
+    constexpr u64 OUTPUT_ID = 2;
+    constexpr u64 OTHER_ID = 3;
+    std::vector<u64> list;
+    ClearQuadrants(list, 10, 8, 8);
+    Push(list, VC::Op::ClearTexture, ClearRect(11, 0, 0, 8, 8, {255, 0, 255, 255}), {}, 0xF);
+    Push(list, VC::Op::ClearTexture, ClearRect(12, 0, 0, 8, 8, {0, 0, 0, 255}), {}, 0xF);
+    const std::array<u32, 8> words{0, 0, 7, 7, 0, 0, 7, 7};
+    Push(list, VC::Op::PushConstants,
+         VC::PushConstantsPayload{.compute = 1, .offset = 0, .size = sizeof(words)},
+         {reinterpret_cast<const u8*>(words.data()), sizeof(words)});
+    BindComputeProgram(list, 99);
+    BindTexture(list, OTHER_ID);
+    BindImages(list, {INPUT_ID});
+    Dispatch(list);
+    BindComputeProgram(list, 100);
+    BindTexture(list, INPUT_ID);
+    BindImages(list, {0, OUTPUT_ID});
+    Dispatch(list);
+    Push(list, VC::Op::CopyTextureToBuffer, CopyToBuffer(BUFFER_POOL_VA, 11, 8, 8));
+    rig.Submit(std::move(list), {99, 100, 10, 11, 12, 1, 2}, {0, 10, 11, 12});
+
+    const std::vector<u8> output(rig.readback, rig.readback + 8u * 8u * 4u);
+    for (u32 y = 0; y < 8; ++y) {
+        for (u32 x = 0; x < 8; ++x) {
+            const Color source = QuadrantColors[(y >= 4 ? 2 : 0) + (x >= 4 ? 1 : 0)];
+            const size_t at = (static_cast<size_t>(y) * 8 + x) * 4;
+            INFO("pixel " << x << "," << y);
+            CHECK(Near(output[at], LinearByte(source.r), 3));
+            CHECK(Near(output[at + 1], LinearByte(source.g), 3));
+            CHECK(Near(output[at + 2], LinearByte(source.b), 3));
+        }
+    }
 }
 
 TEST_CASE("NVN upscale: a movie tensor network upscales into the output extent",

@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <optional>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "common/logging.h"
@@ -32,8 +34,8 @@ constexpr u32 TEXTURE_BINDINGS = Shader::BINDLESS_BINDING_COUNT - 1;
 }
 
 [[nodiscard]] bool NeedsBindlessPrime(const Context::Impl& impl, const Storage& s) noexcept {
-    if (s.image || s.image_failed || s.samples != VK_SAMPLE_COUNT_1_BIT ||
-        s.scale_owner != nullptr) {
+    if (s.image || s.image_failed || s.released_superseded ||
+        s.samples != VK_SAMPLE_COUNT_1_BIT || s.scale_owner != nullptr) {
         return false;
     }
     constexpr VkImageUsageFlags attachment = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -601,6 +603,37 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
                 }
             }
         }
+        std::unordered_set<const Storage*> distinct;
+        std::unordered_map<u64, u32> shared_ids;
+        u64 distinct_bytes = 0;
+        u32 past_table = 0;
+        for (size_t id = 1; id < texture_ids.size(); ++id) {
+            if (texture_ids[id] == 0) {
+                continue;
+            }
+            if (id >= Shader::BINDLESS_TEXTURE_CAPACITY) {
+                ++past_table;
+                continue;
+            }
+            ++shared_ids[texture_ids[id]];
+            if (const Storage* const st = state.entries[id].storage;
+                st && st->image && distinct.insert(st).second) {
+                distinct_bytes += st->vram_bytes;
+            }
+        }
+        u64 common_serial = 0;
+        u32 common_ids = 0;
+        for (const auto& [serial, uses] : shared_ids) {
+            if (uses > common_ids) {
+                common_serial = serial;
+                common_ids = uses;
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] bindless table: game pool spans {} ids, {} past the table; {} distinct "
+                 "textures in {} images ({} MiB), texture {} fills {} ids",
+                 texture_ids.size(), past_table, shared_ids.size(), distinct.size(),
+                 distinct_bytes >> 20, common_serial, common_ids);
         LOG_INFO(Render_Vulkan,
                  "[nvn] bindless table: {} textures registered, {} 2D / {} 2DArray / {} 3D / {} "
                  "cube / {} cubeArray entries hold an image ({} created for it so far), "

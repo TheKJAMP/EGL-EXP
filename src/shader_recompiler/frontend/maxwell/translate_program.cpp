@@ -512,6 +512,52 @@ IR::Program MergeDualVertexPrograms(IR::Program& vertex_a, IR::Program& vertex_b
     return result;
 }
 
+void DropUnreadGeometryOutputs(IR::Program& geometry, const IR::Program* fragment) {
+    Info& info{geometry.info};
+    if (info.stores_indexed_attributes || info.loads_indexed_attributes || info.stores.Legacy() ||
+        (fragment && (fragment->info.loads_indexed_attributes || fragment->info.loads.Legacy()))) {
+        return;
+    }
+    const auto is_generic = [](IR::Attribute attr) {
+        return attr >= IR::Attribute::Generic0X && attr <= IR::Attribute::Generic31W;
+    };
+    const auto is_read = [fragment](size_t index) {
+        return fragment && fragment->info.loads.Generic(index);
+    };
+    for (IR::Block* const block : geometry.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::SetAttribute &&
+                is_generic(inst.Arg(0).Attribute()) &&
+                !is_read(IR::GenericAttributeIndex(inst.Arg(0).Attribute()))) {
+                inst.Invalidate();
+            }
+        }
+    }
+    Optimization::DeadCodeEliminationPass(geometry);
+    std::bitset<IR::NUM_GENERICS> loaded;
+    for (const IR::Block* const block : geometry.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if ((inst.GetOpcode() == IR::Opcode::GetAttribute ||
+                 inst.GetOpcode() == IR::Opcode::GetAttributeU32) &&
+                is_generic(inst.Arg(0).Attribute())) {
+                loaded.set(IR::GenericAttributeIndex(inst.Arg(0).Attribute()));
+            }
+        }
+    }
+    for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
+        for (size_t element = 0; element < 4; ++element) {
+            const IR::Attribute attr{IR::Attribute::Generic0X + index * 4 + element};
+            if (!is_read(index)) {
+                info.stores.Set(attr, false);
+            }
+            if (!loaded[index]) {
+                info.loads.Set(attr, false);
+                info.passthrough.Set(attr, false);
+            }
+        }
+    }
+}
+
 void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& runtime_info) {
     auto& stores = program.info.stores;
     if (stores.Legacy()) {

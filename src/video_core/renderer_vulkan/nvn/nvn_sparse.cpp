@@ -74,6 +74,24 @@ void CompactSparseImageBinds(std::vector<VkSparseImageMemoryBind>& binds, u32 gr
 }
 
 
+std::string_view GpuContentLossName(GpuContentLoss loss) noexcept {
+    switch (loss) {
+    case GpuContentLoss::None:
+        return "never written by the GPU";
+    case GpuContentLoss::GuestWrite:
+        return "guest write";
+    case GpuContentLoss::PoolGone:
+        return "memory pool gone";
+    case GpuContentLoss::Budget:
+        return "page budget";
+    case GpuContentLoss::Superseded:
+        return "written through another view";
+    case GpuContentLoss::Stale:
+        return "contents changed while bound";
+    }
+    return "unknown";
+}
+
 SparsePagePool::SparsePagePool(const MemoryAllocator& allocator, u64 budget_bytes)
     : allocator_{allocator}, budget_{budget_bytes} {}
 
@@ -93,8 +111,13 @@ u32 SparsePagePool::AcquireShared(const SparseAliasKey& key, u32 memory_type_bit
     std::scoped_lock lock{mutex_};
     if (const auto found = by_key_.find(key); found != by_key_.end()) {
         const u32 page = found->second;
-        ++refs_[page];
-        ++shared_extra_refs_;
+        if (refs_[page]++ == 0) {
+            const auto [first, last] = parked_.equal_range(key.source);
+            parked_.erase(std::find_if(first, last,
+                                       [page](const auto& entry) { return entry.second == page; }));
+        } else {
+            ++shared_extra_refs_;
+        }
         reused = epoch_[page] < epoch && stale_[page] == 0;
         return page;
     }
@@ -130,7 +153,72 @@ void SparsePagePool::MarkSharedStale(u32 page) {
     std::scoped_lock lock{mutex_};
     if (page < stale_.size()) {
         stale_[page] = 1;
+        if (std::exchange(gpu_written_[page], u8{0}) != 0) {
+            gpu_content_losses_.fetch_add(1, std::memory_order_release);
+            if (const auto found = key_of_.find(page); found != key_of_.end()) {
+                losses_[found->second.source] = GpuContentLoss::Stale;
+            }
+        }
     }
+}
+
+bool SparsePagePool::HoldGpuContents(std::span<const u32> pages) const {
+    std::scoped_lock lock{mutex_};
+    return std::ranges::all_of(pages, [this](u32 page) {
+        return page < gpu_written_.size() && gpu_written_[page] != 0 && stale_[page] == 0;
+    });
+}
+
+void SparsePagePool::NoteGpuWrite(u32 page) {
+    if (page == NoPage) {
+        return;
+    }
+    std::scoped_lock lock{mutex_};
+    const auto found = key_of_.find(page);
+    if (found == key_of_.end()) {
+        return;
+    }
+    gpu_written_[page] = 1;
+    losses_.erase(found->second.source);
+    const auto [first, last] = parked_.equal_range(found->second.source);
+    for (auto it = first; it != last;) {
+        const u32 superseded = it->second;
+        losses_[it->first] = GpuContentLoss::Superseded;
+        it = parked_.erase(it);
+        ReleaseLocked(superseded);
+    }
+}
+
+void SparsePagePool::DropParked(u64 address, u64 size, GpuContentLoss cause) {
+    std::scoped_lock lock{mutex_};
+    if (parked_.empty() || size == 0) {
+        return;
+    }
+    const u64 first = address >= PageBytes ? address - PageBytes + 1 : 0;
+    for (auto it = parked_.lower_bound(first);
+         it != parked_.end() && (it->first < address || it->first - address < size);) {
+        const u32 page = it->second;
+        losses_[it->first] = cause;
+        it = parked_.erase(it);
+        ReleaseLocked(page);
+    }
+}
+
+GpuContentLoss SparsePagePool::LastLoss(u64 source) const {
+    std::scoped_lock lock{mutex_};
+    const auto found = losses_.find(source);
+    return found == losses_.end() ? GpuContentLoss::None : found->second;
+}
+
+bool SparsePagePool::DropOneParkedLocked() {
+    if (parked_.empty()) {
+        return false;
+    }
+    const u32 page = parked_.begin()->second;
+    losses_[parked_.begin()->first] = GpuContentLoss::Budget;
+    parked_.erase(parked_.begin());
+    ReleaseLocked(page);
+    return true;
 }
 
 void SparsePagePool::ClearSharedStale(u32 page) {
@@ -144,8 +232,10 @@ void SparsePagePool::ClearSharedStale(u32 page) {
 }
 
 u32 SparsePagePool::AllocateLocked(u32 memory_type_bits) {
-    if (used_ + PageBytes > budget_) {
-        return NoPage;
+    while (used_ + PageBytes > budget_) {
+        if (!DropOneParkedLocked()) {
+            return NoPage;
+        }
     }
     const auto usable = [&](u32 page) {
         return blocks_[page / PagesPerBlock].type_bits == memory_type_bits;
@@ -162,6 +252,7 @@ u32 SparsePagePool::AllocateLocked(u32 memory_type_bits) {
             snapshots_[page] = {};
             refs_[page] = 1;
             stale_[page] = 0;
+            gpu_written_[page] = 0;
             return page;
         }
     }
@@ -171,10 +262,16 @@ u32 SparsePagePool::AllocateLocked(u32 memory_type_bits) {
         .memoryTypeBits = memory_type_bits,
     };
     Block block;
+    const auto allocation_begin = std::chrono::steady_clock::now();
     block.allocation =
         allocator_.AllocateSparseMemory(requirements, block.where.memory, block.where.offset);
+    ++block_allocations_.count;
+    block_allocations_.nanoseconds +=
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - allocation_begin)
+                             .count());
     if (block.allocation == VK_NULL_HANDLE) {
-        return NoPage;
+        return DropOneParkedLocked() ? AllocateLocked(memory_type_bits) : NoPage;
     }
     block.type_bits = memory_type_bits;
     block.used_pages = 1;
@@ -195,10 +292,12 @@ u32 SparsePagePool::AllocateLocked(u32 memory_type_bits) {
         refs_.resize(blocks_.size() * PagesPerBlock, 0);
         epoch_.resize(blocks_.size() * PagesPerBlock, 0);
         stale_.resize(blocks_.size() * PagesPerBlock, 0);
+        gpu_written_.resize(blocks_.size() * PagesPerBlock, 0);
     }
     snapshots_[first] = {};
     refs_[first] = 1;
     stale_[first] = 0;
+    gpu_written_[first] = 0;
     used_ += PageBytes;
     return first;
 }
@@ -214,7 +313,19 @@ void SparsePagePool::Free(u32 page) {
         return;
     }
     refs_[page] = 0;
+    if (gpu_written_[page] != 0 && stale_[page] == 0) {
+        if (const auto found = key_of_.find(page); found != key_of_.end()) {
+            parked_.emplace(found->second.source, page);
+            ++free_generation_;
+            return;
+        }
+    }
+    ReleaseLocked(page);
+}
+
+void SparsePagePool::ReleaseLocked(u32 page) {
     stale_[page] = 0;
+    gpu_written_[page] = 0;
     if (const auto found = key_of_.find(page); found != key_of_.end()) {
         by_key_.erase(found->second);
         key_of_.erase(found);
@@ -256,6 +367,11 @@ SparsePagePool::Where SparsePagePool::Get(u32 page) const {
     return {block.where.memory, block.where.offset + PageBytes * (page % PagesPerBlock)};
 }
 
+u64 SparsePagePool::ParkedBytes() const {
+    std::scoped_lock lock{mutex_};
+    return parked_.size() * PageBytes;
+}
+
 u64 SparsePagePool::UsedBytes() const {
     std::scoped_lock lock{mutex_};
     return used_;
@@ -270,7 +386,7 @@ u64 SparsePagePool::ReservedBytes() const {
 
 bool SparsePagePool::HasRoom() const {
     std::scoped_lock lock{mutex_};
-    return used_ + PageBytes <= budget_;
+    return used_ - parked_.size() * PageBytes + PageBytes <= budget_;
 }
 
 
@@ -529,6 +645,7 @@ void SparseBacking::SetTilePagesStale(u32 id, bool stale) {
     if (!share_ || !pool_) {
         return;
     }
+    gpu_noted_levels_ = 0;
     const u32 slots = host_per_x_ * host_per_y_;
     const u32* pages = &tile_pages_[static_cast<size_t>(id) * slots];
     for (u32 slot = 0; slot < slots; ++slot) {
@@ -558,6 +675,52 @@ void SparseBacking::ContentChanged(u64 begin, u64 end) {
                 Queue(tail_flags_[layer], layer, true);
             }
         });
+}
+
+void SparseBacking::NoteGpuWrite(std::optional<u32> level) {
+    if (!share_ || !pool_) {
+        return;
+    }
+    if (const u64 losses = pool_->GpuContentLosses();
+        std::exchange(gpu_noted_losses_, losses) != losses) {
+        gpu_noted_levels_ = 0;
+    }
+    const u64 wanted = level ? u64{1} << (std::min)(*level, 63u) : ~u64{0};
+    if ((gpu_noted_levels_ & wanted) == wanted) {
+        return;
+    }
+    gpu_noted_levels_ |= wanted;
+    const u32 slots = host_per_x_ * host_per_y_;
+    for (u32 id = 0; id < tile_flags_.size(); ++id) {
+        if ((tile_flags_[id] & Bound) == 0 || (level && layout_.Tile(id).level != *level)) {
+            continue;
+        }
+        for (u32 slot = 0; slot < slots; ++slot) {
+            pool_->NoteGpuWrite(tile_pages_[static_cast<size_t>(id) * slots + slot]);
+        }
+    }
+}
+
+bool SparseBacking::MappedTilesBound(std::span<const u8> flags) {
+    return std::ranges::none_of(
+        flags, [](u8 value) { return (value & (Mapped | Bound)) == Mapped; });
+}
+
+SparseBacking::GpuHoldings SparseBacking::HeldGpuContents() const {
+    GpuHoldings holdings;
+    if (!share_ || !pool_) {
+        return holdings;
+    }
+    for (u32 id = 0; id < tile_flags_.size(); ++id) {
+        if ((tile_flags_[id] & Mapped) == 0) {
+            continue;
+        }
+        ++holdings.mapped;
+        if ((tile_flags_[id] & Bound) != 0 && pool_->HoldGpuContents(PagesOfTile(id))) {
+            ++holdings.held;
+        }
+    }
+    return holdings;
 }
 
 void SparseBacking::MarkAllDirty() {
@@ -1029,6 +1192,13 @@ bool SparseBacking::Prepare(Context::Impl& impl, const Storage& s, Uploads& uplo
         BindUnit(impl, s, tail, id, false, image_binds, opaque_binds);
         unbound_now.push_back({tail, id, first, deferred_free_.size() - first});
     };
+    using PhaseClock = std::chrono::steady_clock;
+    std::array<PhaseClock::time_point, 6> phases;
+    phases.fill(PhaseClock::now());
+    const auto phase_done = [&](size_t phase) {
+        std::fill(phases.begin() + phase, phases.end(), PhaseClock::now());
+    };
+    const auto blocks_before = pool_->BlockAllocations();
     bool exhausted = false;
     const u64 generation = pool_->FreeGeneration();
     ++impl.sparse_prepare_epoch;
@@ -1040,8 +1210,12 @@ bool SparseBacking::Prepare(Context::Impl& impl, const Storage& s, Uploads& uplo
             const bool want = mapped || (tail && persistent_tails_);
             const bool have = (flags & Bound) != 0;
             bool reused = false;
-            if (want && have && share_ && !tail && (flags & Dirty) != 0 &&
-                !TilePagesCurrent(impl, s, id)) {
+            const bool recheck = want && have && share_ && !tail && (flags & Dirty) != 0;
+            const bool current = recheck && TilePagesCurrent(impl, s, id);
+            if (current) {
+                reused = pool_->HoldGpuContents(PagesOfTile(id));
+            }
+            if (recheck && !current) {
                 const u32 slots = host_per_x_ * host_per_y_;
                 u32* pages = &tile_pages_[static_cast<size_t>(id) * slots];
                 std::vector<u32> old(pages, pages + slots);
@@ -1103,11 +1277,15 @@ bool SparseBacking::Prepare(Context::Impl& impl, const Storage& s, Uploads& uplo
     starved_only_ = starved_ != 0;
     starved_generation_ = generation;
     bool queued = false;
+    phase_done(1);
     if (!image_binds.empty() || !opaque_binds.empty()) {
+        gpu_noted_levels_ = 0;
         impl.FlushSubmitBatch();
+        phase_done(2);
         if (impl.mario_kart_world) {
             CompactSparseImageBinds(image_binds, granule_x_, granule_y_);
         }
+        phase_done(3);
         const VkSparseImageMemoryBindInfo image_info{
             .image = *s.image,
             .bindCount = static_cast<u32>(image_binds.size()),
@@ -1198,6 +1376,7 @@ bool SparseBacking::Prepare(Context::Impl& impl, const Storage& s, Uploads& uplo
         }
         impl.stats.virtual_sparse_binds.fetch_add(image_binds.size() + opaque_binds.size(),
                                                   std::memory_order_relaxed);
+        phase_done(4);
     }
     if (!queued) {
         for (const ReboundTile& rebound : rebound_now) {
@@ -1216,12 +1395,47 @@ bool SparseBacking::Prepare(Context::Impl& impl, const Storage& s, Uploads& uplo
             uploads.zero_tails.push_back(id);
         }
     }
+    constexpr s32 R16_HEIGHT = 6;
+    if (impl.mario_kart_world && share_ && s.desc.format == R16_HEIGHT &&
+        s.extent.width == 8192 && s.extent.height == 8192) {
+        constexpr u32 MAX_LINES = 400;
+        for (const u32 id : uploads.tiles) {
+            u64 source = 0;
+            if (impl.mkw_height_refill_lines >= MAX_LINES || !TileSource(impl, s, id, source)) {
+                continue;
+            }
+            ++impl.mkw_height_refill_lines;
+            const SparseTileRef ref = layout_.Tile(id);
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] MKW height map tile level {} ({}, {}) at {:#x} filled from guest memory "
+                     "at present {}: {}",
+                     ref.level, ref.x, ref.y, source,
+                     impl.stats.presents.load(std::memory_order_relaxed),
+                     GpuContentLossName(pool_->LastLoss(source)));
+        }
+    }
     for (const u32 id : uploads.tiles) {
         tile_flags_[id] &= static_cast<u8>(~Dirty);
         SetTilePagesStale(id, false);
     }
     for (const u32 id : uploads.tails) {
         tail_flags_[id] &= static_cast<u8>(~Dirty);
+    }
+    phase_done(5);
+    if (phases[5] - phases[0] >= std::chrono::milliseconds{5}) {
+        const auto span = [&](size_t phase) {
+            return std::chrono::duration<double, std::milli>(phases[phase] - phases[phase - 1])
+                .count();
+        };
+        const auto blocks = pool_->BlockAllocations();
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] slow sparse prepare {}x{}x{}: pages {:.1f} ms ({} blocks in {:.1f} ms), "
+                 "flush {:.1f}, compact {:.1f}, submit {:.1f}, retire {:.1f}; {} tiles bound, "
+                 "{} rebound",
+                 s.extent.width, s.extent.height, layout_.layers, span(1),
+                 blocks.count - blocks_before.count,
+                 static_cast<double>(blocks.nanoseconds - blocks_before.nanoseconds) / 1e6, span(2),
+                 span(3), span(4), span(5), bound_now.size(), rebound_now.size());
     }
     return true;
 }

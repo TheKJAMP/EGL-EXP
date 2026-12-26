@@ -7,6 +7,13 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+#endif
 #elif defined(__linux__)
 #include <time.h>
 #endif
@@ -31,6 +38,38 @@ std::optional<u64> CurrentThreadCpuTimeNs() {
 #else
     return std::nullopt;
 #endif
+}
+
+std::optional<ThreadClock> ReadThreadClock() {
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+    ULONG64 cycles{};
+    if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
+        return std::nullopt;
+    }
+    return ThreadClock{.cpu = cycles, .reference = __rdtsc()};
+#elif defined(__linux__)
+    const auto cpu = CurrentThreadCpuTimeNs();
+    timespec time{};
+    if (!cpu || clock_gettime(CLOCK_MONOTONIC, &time) != 0) {
+        return std::nullopt;
+    }
+    return ThreadClock{
+        .cpu = *cpu,
+        .reference =
+            static_cast<u64>(time.tv_sec) * 1'000'000'000 + static_cast<u64>(time.tv_nsec),
+    };
+#else
+    return std::nullopt;
+#endif
+}
+
+u64 CpuNanoseconds(const ThreadClock& before, const ThreadClock& after, u64 wall_ns) {
+    if (after.cpu <= before.cpu || after.reference <= before.reference) {
+        return 0;
+    }
+    const double share = static_cast<double>(after.cpu - before.cpu) /
+                         static_cast<double>(after.reference - before.reference);
+    return share >= 1.0 ? wall_ns : static_cast<u64>(static_cast<double>(wall_ns) * share);
 }
 
 }

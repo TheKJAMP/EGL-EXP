@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -19,6 +20,7 @@
 
 #include "common/common_types.h"
 #include "video_core/nvn/timestamp_mode.h"
+#include "video_core/renderer_vulkan/nvn/nvn_condition_prefetch.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -81,6 +83,7 @@ struct CounterBatch {
         PoolBounds& bounds = PoolBoundsFor(pool);
         bounds.begin = (std::min)(bounds.begin, offset);
         bounds.end = (std::max)(bounds.end, offset + sizeof(u64));
+        IndexReport(bounds, offset, static_cast<u32>(reports.size() - 1));
     }
     [[nodiscard]] bool Writes(const void* pool, u64 offset, u64 size,
                               size_t limit = ~size_t{0}) const noexcept {
@@ -98,6 +101,20 @@ struct CounterBatch {
             return false;
         }
         const size_t count = (std::min)(limit, reports.size());
+        if (bounds->indexed && size != 0 && offset + size > offset) {
+            const u64 first = (std::max)(offset, bounds->begin) / CELL_BYTES;
+            const u64 last = ((std::min)(offset + size, bounds->end) - 1) / CELL_BYTES;
+            if (last - first < count / 2) {
+                const u64 pool_key = PoolKey(*bounds);
+                for (u64 cell = first; cell <= last; ++cell) {
+                    const u32* const report = first_reports.Find(pool_key | cell);
+                    if (report != nullptr && *report < count) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
         for (size_t i = 0; i < count; ++i) {
             const Report& report = reports[i];
             if (report.pool == pool && report.offset < offset + size &&
@@ -112,24 +129,50 @@ struct CounterBatch {
         queries.clear();
         reports.clear();
         pool_bounds.clear();
+        first_reports.Clear();
     }
 
 private:
+    static constexpr u64 CELL_BYTES = 4;
+    static constexpr u32 CELL_BITS = 48;
+    static constexpr u64 MAX_INDEXED_POOLS = u64{1} << (64 - CELL_BITS);
+
     struct PoolBounds {
         const void* pool{};
         u64 begin{~u64{0}};
         u64 end{0};
+        bool indexed{true};
     };
+    struct CellHash {
+        u64 operator()(u64 key) const noexcept {
+            return (key ^ (key >> 32)) * 0x9E3779B97F4A7C15ULL;
+        }
+    };
+    [[nodiscard]] u64 PoolKey(const PoolBounds& bounds) const noexcept {
+        return static_cast<u64>(&bounds - pool_bounds.data()) << CELL_BITS;
+    }
+    void IndexReport(PoolBounds& bounds, u64 offset, u32 report) {
+        const u64 cell = offset / CELL_BYTES;
+        if (offset % CELL_BYTES != 0 || cell + 1 >= u64{1} << CELL_BITS ||
+            pool_bounds.size() > MAX_INDEXED_POOLS) {
+            bounds.indexed = false;
+            return;
+        }
+        const u64 pool_key = PoolKey(bounds);
+        first_reports.Obtain(pool_key | cell, report);
+        first_reports.Obtain(pool_key | (cell + 1), report);
+    }
     [[nodiscard]] PoolBounds& PoolBoundsFor(const void* pool) noexcept {
         for (PoolBounds& bounds : pool_bounds) {
             if (bounds.pool == pool) {
                 return bounds;
             }
         }
-        pool_bounds.push_back({pool, ~u64{0}, 0});
+        pool_bounds.push_back({.pool = pool});
         return pool_bounds.back();
     }
     std::vector<PoolBounds> pool_bounds;
+    EpochMap<u64, u32, CellHash> first_reports;
 };
 
 class AreaRing {
@@ -210,6 +253,13 @@ struct CounterEngineStats {
     std::atomic<u64> conditions_prefetched{};
     std::atomic<u64> conditions_cpu{};
     std::atomic<u64> conditions_unresolved{};
+    std::atomic<u64> condition_batches{};
+    std::atomic<u64> conditions_unused{};
+    std::atomic<u64> conditions_cleared_raw{};
+    std::atomic<u64> conditions_cleared_boundary{};
+    std::atomic<u64> slot_waits{};
+    std::atomic<u64> slot_wait_ns{};
+    std::atomic<u64> timestamp_reads{};
     std::atomic<u64> conditions_false{};
     std::atomic<u64> ops_gated{};
     std::atomic<u64> ops_skipped{};
@@ -227,7 +277,7 @@ public:
     static constexpr u32 MAX_QUEUES = 64;
     static constexpr u32 ACCUMULATOR_STRIDE = 16;
     static constexpr u32 SLOT_SIZE = 64;
-    static constexpr u32 SLOT_COUNT = 2048;
+    static constexpr u32 SLOT_COUNT = 32768;
     static constexpr u32 BLOCK_QUERIES = 128;
     static constexpr u32 REPORT_PAIR_SPAN = 24;
     static constexpr u32 RESOLVE_RING_SIZE = 2u << 20;
@@ -269,6 +319,7 @@ public:
         u64 b_offset;
         u32 mode;
     };
+    static void AppendConditionCopies(const ConditionInput& condition, u64 slot, std::vector<std::pair<VkBuffer, VkBufferCopy>>& copies);
     static constexpr u32 MAX_CONDITION_BATCH = 256;
 
     void RecordCondition(vk::CommandBuffer cmd, VkBuffer a_buffer, u64 a_offset, VkBuffer b_buffer,
@@ -311,6 +362,8 @@ private:
     [[nodiscard]] QueryRef Stamp(vk::CommandBuffer cmd, CounterFlight& flight, bool top_of_pipe);
     [[nodiscard]] std::optional<u64> ReadTicks(const CounterFlight& flight, QueryRef query) const;
     [[nodiscard]] s64 GpuNanoseconds(u64 ticks);
+    [[nodiscard]] std::optional<u64> ReadReportTicks(const CounterFlight& flight, QueryRef query);
+    void WaitForSlot(u32 index);
     void ReleaseBlocks(CounterFlight& flight);
     void CompleteReports(CounterFlight& flight, VideoCommon::Nvn::GuestMemory* memory,
                          VideoCommon::Nvn::FrameReportClock& report_clock);
@@ -338,11 +391,15 @@ private:
 
     u64 next_slot{0};
     std::vector<u64> slot_seq;
+    u64 slot_completed_seq{0};
     std::vector<std::pair<VkBuffer, VkBufferCopy>> condition_copies;
     std::vector<VkBufferCopy> condition_regions;
     AreaRing area_ring{RESOLVE_RING_SIZE};
     std::vector<VkBufferCopy> report_regions;
-    std::unordered_set<u64> region_offsets;
+    GranuleSet region_offsets;
+
+    std::array<u64, BLOCK_QUERIES> block_ticks{};
+    std::optional<u32> block_ticks_index;
 
     std::mutex block_mutex;
     std::vector<QueryBlock> free_blocks;

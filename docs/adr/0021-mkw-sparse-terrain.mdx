@@ -14,6 +14,8 @@ Small terrain windows and large terrain maps can share physical sparse pages. A 
 
 Allow qualifying single-level terrain windows to use sparse backing. Translate writes by guest address so all overlapping pool mappings can see the update. For large terrain maps, use the physical GPU buffer for tile uploads when the CPU snapshot is empty or the mirror has pending GPU writes.
 
+The game writes a terrain window, releases it, and binds the large map over the same memory many frames later. Park a shared page that the GPU wrote when its last image goes, and hand it to the next image with the same source address and tile shape. Drop it when the guest memory changes, when another view writes the same source, when the pool memory goes away, or when the page budget needs the room.
+
 ## Consequences
 
-Matching ordinary images can supply newer data through overlap resolution. Sparse peers already share pages, so copying between those images would duplicate writes to the same backing.
+Matching ordinary images can supply newer data through overlap resolution. Sparse peers already share pages, so copying between those images would duplicate writes to the same backing. Parked pages count as free room, so they do not lower the page budget. A tile whose shared page already holds GPU contents skips the guest upload, which would replace them with older bytes. A save state does not include parked pages, so terrain that no image uses at that moment is lost on a load.

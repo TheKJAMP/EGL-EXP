@@ -524,7 +524,7 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
     text += "Bytes are the CPU view of guest memory when the draw was recorded (the GPU may read a "
             "staged copy or a VRAM mirror instead, see staged= and each binding's placement; it "
             "runs later).\n";
-    for (u32 b = 0; b < vertex_input.binding_count && b < MAX_VERTEX_STREAMS; ++b) {
+    for (u32 b = 0; b < vertex_input.binding_count; ++b) {
         const auto& binding = vertex_input.bindings[b];
         text += fmt::format("binding {} stride {} rate {} divisor {}\n", binding.binding,
                             binding.stride, static_cast<u32>(binding.inputRate), binding.divisor);
@@ -539,7 +539,7 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
     for (u32 i = 0; i < info.stream_count; ++i) {
         const Probe::Stream& stream = info.streams[i];
         u32 stride = 0;
-        for (u32 b = 0; b < vertex_input.binding_count && b < MAX_VERTEX_STREAMS; ++b) {
+        for (u32 b = 0; b < vertex_input.binding_count; ++b) {
             if (vertex_input.bindings[b].binding == stream.slot) {
                 stride = vertex_input.bindings[b].stride;
             }

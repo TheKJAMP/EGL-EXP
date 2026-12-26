@@ -13,4 +13,13 @@ namespace Common {
 
 std::optional<u64> CurrentThreadCpuTimeNs();
 
+struct ThreadClock {
+    u64 cpu{};
+    u64 reference{};
+};
+
+[[nodiscard]] std::optional<ThreadClock> ReadThreadClock();
+
+[[nodiscard]] u64 CpuNanoseconds(const ThreadClock& before, const ThreadClock& after, u64 wall_ns);
+
 }

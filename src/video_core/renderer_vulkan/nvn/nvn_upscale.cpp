@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -18,6 +20,7 @@
 #include "video_core/host_shaders/blit_color_srgb_to_linear_frag_spv.h"
 #include "video_core/host_shaders/full_screen_triangle_vert_spv.h"
 #include "video_core/renderer_vulkan/nvn/nvn_command_stream.h"
+#include "video_core/renderer_vulkan/nvn/nvn_compute_chain.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
 #ifdef EGLANTINE_STREAMLINE
@@ -33,6 +36,21 @@
 namespace Vulkan::Nvn {
 
 namespace {
+
+constexpr u32 CameraMotionViewport = 0x4E445352;
+
+void TimeUpscale(std::optional<GpuProf::Scope>& scope, GpuProf::Flight* flight, DrawHost& host,
+                 u64 part, u32 width, u32 height) {
+    scope.reset();
+    if (flight != nullptr) {
+        scope.emplace(flight, host.HostCmd(),
+                      GpuProf::Tag{.kind = GpuProf::Kind::Copy,
+                                   .count = 1,
+                                   .hash_a = part,
+                                   .width = width,
+                                   .height = height});
+    }
+}
 
 void LogUpscaleStage(std::string_view what, const char* stage) {
     static Common::BootCounter boot;
@@ -102,6 +120,11 @@ void NoteUpscale(Context::Impl& impl, const auto& job, const char* stage) {
                                                          : Stage::Bilinear;
         impl.upscaled_input_width = job.input_rect.width;
         impl.upscaled_input_height = job.input_rect.height;
+        const u64 size = u64{job.input_rect.width} << 32 | job.input_rect.height;
+        const u64 previous = impl.stats.render_size.exchange(size, std::memory_order_relaxed);
+        if (previous != 0 && previous != size) {
+            impl.stats.render_size_changes.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     impl.upscaled_output_width = job.output_rect.width;
     impl.upscaled_output_height = job.output_rect.height;
@@ -290,8 +313,9 @@ VkPipeline UpscaleDecodePipelines::Get(const Device& device, VkRenderPass render
 bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
                                const VideoCore::Upscaler::Rect* input_rect_override) {
 #ifdef EGLANTINE_STREAMLINE
-    if (impl.game_dlss_failed || job.host_inputs || job.depth.texture == nullptr ||
-        job.motion_vectors.texture == nullptr || !GameDlss::Available()) {
+    if (impl.game_dlss_failed || (job.host_inputs && !job.camera_motion) ||
+        job.depth.texture == nullptr ||
+        (job.motion_vectors.texture == nullptr && !job.camera_motion) || !GameDlss::Available()) {
         return false;
     }
     const VideoCore::Upscaler::Rect input_rect =
@@ -343,6 +367,18 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
     request.motion_vectors =
         image_of(job.motion_vectors, job.motion_width != 0 ? job.motion_width : render.width,
                  job.motion_height != 0 ? job.motion_height : render.height);
+    if (job.camera_motion) {
+        request.motion_vectors = {
+            .image = *job.camera_motion->image,
+            .view = *job.camera_motion->view,
+            .format = CameraMotionPass::Format,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+            .width = job.camera_motion->extent.width,
+            .height = job.camera_motion->extent.height,
+            .rect_width = render.width,
+            .rect_height = render.height,
+        };
+    }
     request.exposure = image_of(job.exposure, 1, 1);
     request.bias = image_of(job.bias, render.width, render.height);
     if (request.color.image == VK_NULL_HANDLE || request.depth.image == VK_NULL_HANDLE ||
@@ -360,7 +396,9 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
     bool reset = job.reset;
     const bool new_target = !state.target || state.output.width != output.width ||
                             state.output.height != output.height;
-    if (new_target || state.render.width != render.width || state.render.height != render.height) {
+    const bool new_render =
+        state.render.width != render.width || state.render.height != render.height;
+    if (new_target || (new_render && !job.camera_motion)) {
         LOG_INFO(Render_Vulkan,
                  "[nvn] game DLSS (Streamline) network {}: {}x{} -> {}x{}{}{}{}, motion vectors "
                  "{}x{}",
@@ -432,6 +470,9 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
             .subresourceRange = TargetRange,
         };
     };
+    std::optional<GpuProf::Scope> timed;
+    TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_INPUT, render.width,
+                render.height);
     for (const UpscaleImage* image :
          {&job.input, &job.depth, &job.motion_vectors, &job.exposure, &job.bias}) {
         if (image->texture != nullptr) {
@@ -457,16 +498,23 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
     request.frame_index = evaluation;
     request.jitter[0] = job.jitter[0];
     request.jitter[1] = job.jitter[1];
-    request.motion_scale[0] = job.motion_scale[0];
-    request.motion_scale[1] = job.motion_scale[1];
+    request.motion_scale[0] =
+        job.camera_motion ? 1.0f / static_cast<f32>(render.width) : job.motion_scale[0];
+    request.motion_scale[1] =
+        job.camera_motion ? 1.0f / static_cast<f32>(render.height) : job.motion_scale[1];
     request.pre_exposure = job.pre_exposure;
     request.dlaa = dlaa;
+    request.dynamic_resolution = job.camera_motion != nullptr;
     request.reset = reset;
     request.depth_inverted = job.depth_inverted;
-    request.hdr_color = job.hdr_color;
-    request.auto_exposure =
-        job.auto_exposure || (job.hdr_color && request.exposure.image == VK_NULL_HANDLE);
+    const auto colour = VideoCore::Upscaler::DescribeDlssColour(
+        job.host_inputs ? VideoCore::Upscaler::REPLACEMENT_DLSS_COLOUR : 0, job.hdr_color, job.auto_exposure,
+        request.exposure.image != VK_NULL_HANDLE);
+    request.hdr_color = colour.hdr;
+    request.auto_exposure = colour.auto_exposure;
     request.motion_vectors_jittered = job.motion_vectors_jittered;
+    TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_RUN, output.width,
+                output.height);
     CommandStream::Drain();
     const bool evaluated = GameDlss::Evaluate(*cmd, request);
     bound_pipeline = VK_NULL_HANDLE;
@@ -475,6 +523,8 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
         return false;
     }
 
+    TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_OUTPUT, output.width,
+                output.height);
     cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                         target_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                                        VK_IMAGE_LAYOUT_GENERAL));
@@ -507,8 +557,9 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
 
 bool DrawContext::EvaluateFsr3(const UpscaleJob& job,
                                const VideoCore::Upscaler::Rect* input_rect_override) {
-    if (impl.game_fsr3_failed || !job.game_dlss || job.host_inputs ||
-        job.depth.texture == nullptr || job.motion_vectors.texture == nullptr ||
+    if (impl.game_fsr3_failed || (!job.camera_motion && (!job.game_dlss || job.host_inputs)) ||
+        job.depth.texture == nullptr ||
+        (job.motion_vectors.texture == nullptr && !job.camera_motion) ||
         job.hdr_color != job.depth_inverted || job.motion_vectors_jittered) {
         return false;
     }
@@ -566,7 +617,8 @@ bool DrawContext::EvaluateFsr3(const UpscaleJob& job,
     };
     const VkImageView color_view = view_of(job.input);
     const VkImageView depth_view = view_of(job.depth);
-    const VkImageView motion_view = view_of(job.motion_vectors);
+    const VkImageView motion_view =
+        job.camera_motion ? *job.camera_motion->view : view_of(job.motion_vectors);
     if (color_view == VK_NULL_HANDLE || depth_view == VK_NULL_HANDLE ||
         motion_view == VK_NULL_HANDLE) {
         return false;
@@ -604,10 +656,17 @@ bool DrawContext::EvaluateFsr3(const UpscaleJob& job,
         .sharpen = sharpen,
         .sharpness = 1.0f - stops / 2.0f,
     };
+    std::optional<GpuProf::Scope> timed;
+    TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_INPUT, render.width,
+                render.height);
     for (const UpscaleImage* image : {&job.input, &job.depth, &job.motion_vectors}) {
-        host->HostTransition(*image->texture->storage, VK_IMAGE_LAYOUT_GENERAL);
+        if (image->texture != nullptr) {
+            host->HostTransition(*image->texture->storage, VK_IMAGE_LAYOUT_GENERAL);
+        }
     }
     host->HostFlushBarrier();
+    TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_RUN, output.width,
+                output.height);
     vk::CommandBuffer cmd = host->HostCmd();
     VkImage output_image = VK_NULL_HANDLE;
     try {
@@ -631,6 +690,8 @@ bool DrawContext::EvaluateFsr3(const UpscaleJob& job,
     state.has_last_time = true;
     state.last_present = impl.presents_recorded;
 
+    TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_OUTPUT, output.width,
+                output.height);
     Texture& output_texture = *job.output.texture;
     host->HostTransition(*output_texture.storage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     host->HostFlushBarrier();
@@ -838,6 +899,7 @@ bool DrawContext::UpscaleWithoutDlss(const UpscaleJob& job, bool use_fsr) {
         }
         return resources.GetView(input, key);
     };
+    std::optional<GpuProf::Scope> timed;
     if (use_fsr) {
         const VkExtent2D extent{output_rect.width, output_rect.height};
         if (!impl.upscaler_fsr || !impl.upscaler_fsr_extent ||
@@ -852,8 +914,12 @@ bool DrawContext::UpscaleWithoutDlss(const UpscaleJob& job, bool use_fsr) {
         if (!input_view) {
             return false;
         }
+        TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_INPUT, input_rect.width,
+                    input_rect.height);
         host->HostTransition(*input.storage, VK_IMAGE_LAYOUT_GENERAL);
         host->HostFlushBarrier();
+        TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_RUN, extent.width,
+                    extent.height);
         const u32 input_width = LevelSize(input.desc.width, job.input.level);
         const u32 input_height = LevelSize(input.desc.height, job.input.level);
         const Common::Rectangle<f32> crop{
@@ -866,6 +932,8 @@ bool DrawContext::UpscaleWithoutDlss(const UpscaleJob& job, bool use_fsr) {
             impl.device, host->HostCmd(), 0, *input.storage->image, input_view,
             {input_width, input_height}, crop);
         host->HostFlight().keepalive.push_back(impl.upscaler_fsr->TakeRecordResources());
+        TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_OUTPUT, extent.width,
+                    extent.height);
         if (job.decode_srgb &&
             UpscaleDecodeSrgb(job, result_view,
                               {0, 0, output_rect.width, output_rect.height}, extent)) {
@@ -894,6 +962,8 @@ bool DrawContext::UpscaleWithoutDlss(const UpscaleJob& job, bool use_fsr) {
                 return false;
             }
         }
+        TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_OUTPUT, output_rect.width,
+                    output_rect.height);
         host->HostTransition(*input.storage, VK_IMAGE_LAYOUT_GENERAL);
         if (decode_view != VK_NULL_HANDLE) {
             host->HostFlushBarrier();
@@ -944,7 +1014,8 @@ bool DrawContext::RunUpscale(const UpscaleJob& job, const char*& stage) {
     }
     const bool dlss_requested = backend == VideoCore::Upscaler::Backend::Dlss ||
                                 backend == VideoCore::Upscaler::Backend::Dlaa;
-    const bool fsr_replacement = setting == Settings::Upscaler::Fsr && job.game_dlss;
+    const bool temporal_inputs = job.game_dlss || job.camera_motion != nullptr;
+    const bool fsr_replacement = setting == Settings::Upscaler::Fsr && temporal_inputs;
     static const char* const replacement_override = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
     const std::string_view replacement =
         replacement_override != nullptr ? std::string_view{replacement_override} : std::string_view{};
@@ -984,7 +1055,7 @@ bool DrawContext::RunUpscale(const UpscaleJob& job, const char*& stage) {
             return true;
         }
     }
-    if ((dlss_requested || fsr_replacement) && !skip_fsr3 && job.game_dlss &&
+    if ((dlss_requested || fsr_replacement) && !skip_fsr3 && temporal_inputs &&
         !dlaa_input_too_large) {
         if (EvaluateFsr3(job)) {
             stage = same_extent ? "FSR 3.1 (native AA)" : "FSR 3.1";
@@ -1057,35 +1128,23 @@ bool DrawContext::NetworkReplacementWanted() const {
                                                     impl.RescaleFactor().Active());
 }
 
-void DrawContext::NoteComputeChain() {
-    const StageBindings& bound = stages[STAGE_COMPUTE];
-    VideoCore::Upscaler::ComputeChainEntry entry;
-    size_t count = 0;
-    for (const u64 handle : bound.combined) {
-        if (handle == 0) {
-            continue;
-        }
-        if (const auto& texture = TextureOfId(VideoCommon::Nvn::TextureIdOf(static_cast<u32>(handle)))) {
-            entry.sampled[count++] = VideoCore::Upscaler::NetworkTextureSerial(
-                texture->serial, texture->desc.view_of);
-            if (count == entry.sampled.size()) {
-                break;
-            }
-        }
-    }
-    count = 0;
-    for (const u64 handle : bound.image) {
-        if (handle == 0) {
-            continue;
-        }
-        if (const auto& texture = TextureOfId(VideoCommon::Nvn::TextureIdOf(static_cast<u32>(handle)))) {
-            entry.written[count++] = VideoCore::Upscaler::NetworkTextureSerial(
-                texture->serial, texture->desc.view_of);
-            if (count == entry.written.size()) {
-                break;
-            }
-        }
-    }
+void DrawContext::NoteComputeChain(const VC::DescriptorLayout& layout) {
+    const auto entry = ComputeChainEntryOf(
+        layout.bindings, [&](const VC::DescriptorBinding& binding, u32 element) -> u64 {
+            const VC::HandleRef texture_ref = VC::HandleElement(binding.texture, element);
+            const VC::HandleRef sampler_ref = VC::HandleElement(binding.sampler, element);
+            const auto kind = binding.kind == VC::DescriptorKind::StorageImage
+                                  ? VC::HandleWordKind::Image
+                                  : VC::HandleWordKind::Texture;
+            const std::optional<u32> word =
+                IsUniformHandlePair(texture_ref, sampler_ref)
+                    ? ReadUniformHandlePair(STAGE_COMPUTE, texture_ref, sampler_ref, kind)
+                    : ReadBindingHandleWord(layout, binding, texture_ref, kind, element);
+            const auto& texture = TextureOfId(VC::TextureIdOf(word.value_or(0)));
+            return texture ? VideoCore::Upscaler::NetworkTextureSerial(texture->serial,
+                                                                      texture->desc.view_of)
+                           : 0;
+        });
     impl.compute_chain[impl.compute_chain_next] = entry;
     impl.compute_chain_next = (impl.compute_chain_next + 1) % impl.compute_chain.size();
     impl.compute_chain_count =
@@ -1157,13 +1216,44 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
     std::shared_ptr<Texture> colour = colour_it != impl.textures.end() ? colour_it->second : nullptr;
     if (!colour || !is_colour(colour_serial)) {
         static Common::BootCounter no_colour_logged;
-        if (no_colour_logged.First()) {
+        const u64 count = no_colour_logged.Next() + 1;
+        if (std::has_single_bit(count)) {
+            std::string seen;
+            for (u32 i = 0; i < impl.compute_chain_count; ++i) {
+                if (std::ranges::find(chain[i].written, network_input->serial) ==
+                    chain[i].written.end()) {
+                    continue;
+                }
+                for (const u64 serial : chain[i].sampled) {
+                    if (serial == 0) {
+                        continue;
+                    }
+                    const auto it = impl.textures.find(serial);
+                    const Texture* texture =
+                        it != impl.textures.end() ? it->second.get() : nullptr;
+                    const auto writer = std::find_if(
+                        chain.begin(), chain.begin() + impl.compute_chain_count,
+                        [&](const auto& entry) {
+                            return std::ranges::find(entry.written, serial) != entry.written.end();
+                        });
+                    seen += fmt::format(
+                        " t{:x} {}x{} format {}{}{}", serial, texture ? texture->desc.width : 0,
+                        texture ? texture->desc.height : 0,
+                        texture ? static_cast<u32>(texture->host.format) : 0,
+                        is_colour(serial) ? "" : " not a colour",
+                        writer != chain.begin() + impl.compute_chain_count
+                            ? fmt::format(" written {} dispatches ago", writer - chain.begin() + 1)
+                            : std::string{});
+                }
+                break;
+            }
             LOG_WARNING(Render_Vulkan,
-                        "[nvn] NDSR upscale not replaced: the network's input {}x{} (format {}) is "
-                        "not a colour and no scene colour was found behind it; the game's own "
-                        "network runs",
-                        network_input->desc.width, network_input->desc.height,
-                        static_cast<u32>(network_input->host.format));
+                        "[nvn] NDSR upscale not replaced (#{}): no scene colour behind the "
+                        "network's input t{:x} {}x{} (format {}); its writer samples:{}; the "
+                        "game's own network runs",
+                        count, network_input->serial, network_input->desc.width,
+                        network_input->desc.height, static_cast<u32>(network_input->host.format),
+                        seen.empty() ? " nothing" : seen);
         }
         return false;
     }
@@ -1247,14 +1337,139 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
     job.output.y = job.output_rect.y;
     job.prefer_bilinear =
         VideoCore::Upscaler::IsUpscaledSize(input_rect, impl.game_dlss_outputs);
-    job.prefer_dlss = !job.prefer_bilinear && factor.Active() &&
+    std::shared_ptr<Texture> camera_depth;
+    const bool camera_motion = !job.prefer_bilinear && !job.decode_srgb && WantsCameraMotion() &&
+                               PrepareCameraMotion(job, twins[0] != nullptr, camera_depth);
+    job.prefer_dlss = !job.prefer_bilinear && (factor.Active() || camera_motion) &&
                       VideoCore::Upscaler::Effective() == Settings::Upscaler::Auto;
     const char* stage = nullptr;
-    if (!RunUpscale(job, stage)) {
+    const bool upscaled = RunUpscale(job, stage);
+    if (camera_motion) {
+        const std::string_view name{upscaled ? stage : ""};
+        impl.camera_motion.Finish(name.starts_with("DLSS") || name.starts_with("DLAA") ||
+                                      name.starts_with("FSR 3"),
+                                  job.output_rect.width);
+    }
+    if (!upscaled) {
         return false;
     }
     NoteUpscale(impl, job, stage);
     LogNetworkReplacement(stage, job.input_rect, job.output_rect, basis, job.decode_srgb);
+    return true;
+}
+
+bool DrawContext::WantsCameraMotion() const {
+    static const char* const replacement = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
+    const Settings::Upscaler setting = VideoCore::Upscaler::Effective();
+    if (impl.camera_motion_failed || setting == Settings::Upscaler::Bilinear ||
+        setting == Settings::Upscaler::Game ||
+        (replacement != nullptr && std::string_view{replacement} == "fsr1")) {
+        return false;
+    }
+#ifdef EGLANTINE_STREAMLINE
+    if (!impl.game_dlss_failed && GameDlss::Available()) {
+        return true;
+    }
+#endif
+    return !impl.game_fsr3_failed;
+}
+
+bool DrawContext::PrepareCameraMotion(UpscaleJob& job, bool scaled,
+                                      std::shared_ptr<Texture>& depth) {
+    impl.camera_motion.Arm();
+    if (job.input_rect.x != 0 || job.input_rect.y != 0) {
+        return false;
+    }
+    const VkExtent2D size{job.input_rect.width, job.input_rect.height};
+    const auto evaluation =
+        impl.camera_motion.Begin(size.width, size.height, CameraMotion::Clock::now());
+    if (!evaluation) {
+        return false;
+    }
+    const auto drop = [&] {
+        impl.camera_motion.Finish(false, 0);
+        return false;
+    };
+    const auto it = impl.textures.find(evaluation->depth);
+    if (it == impl.textures.end() || !it->second || !it->second->storage) {
+        return drop();
+    }
+    depth = it->second;
+    impl.NoteUse(*depth, host->HostFlight().seq);
+    if (scaled) {
+        std::shared_ptr<Texture> twin;
+        if (!UpscaleTwinOf(*depth, 0, twin)) {
+            return drop();
+        }
+        depth = std::move(twin);
+    } else if (!host->HostEnsureContents(*depth->storage, false)) {
+        return drop();
+    }
+    const Storage& storage = *depth->storage;
+    if (!storage.image || (storage.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) == 0 ||
+        storage.type != VK_IMAGE_TYPE_2D || storage.samples != VK_SAMPLE_COUNT_1_BIT ||
+        depth->desc.width < size.width || depth->desc.height < size.height) {
+        return drop();
+    }
+    const VkImageView depth_view =
+        resources.GetView(*depth, {
+                                      .format = ViewFormat(*depth, VK_FORMAT_UNDEFINED),
+                                      .type = VK_IMAGE_VIEW_TYPE_2D,
+                                      .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+                                      .base_level = 0,
+                                      .levels = 1,
+                                      .base_layer = 0,
+                                      .layers = 1,
+                                  });
+    if (depth_view == VK_NULL_HANDLE) {
+        return drop();
+    }
+    std::optional<GpuProf::Scope> timed;
+    TimeUpscale(timed, ProfFlight(), *host, GpuProf::SUB_UPSCALE_MOTION, size.width,
+                size.height);
+    host->HostTransition(*depth->storage, VK_IMAGE_LAYOUT_GENERAL);
+    host->HostFlushBarrier();
+    vk::CommandBuffer cmd = host->HostCmd();
+    try {
+        if (!impl.camera_motion_pass) {
+            impl.camera_motion_pass =
+                std::make_unique<CameraMotionPass>(impl.device, *impl.allocator);
+        }
+        job.camera_motion = impl.camera_motion_pass->Record(
+            cmd, depth_view, size, evaluation->reprojection, host->HostFlight().keepalive);
+    } catch (const vk::Exception& exception) {
+        LOG_ERROR(Render_Vulkan, "[nvn] camera motion pass failed: {}", exception.what());
+        impl.camera_motion_failed = true;
+        job.camera_motion.reset();
+    }
+    cmd.ForgetComputePipeline();
+    bound_pipeline = VK_NULL_HANDLE;
+    if (!job.camera_motion) {
+        return drop();
+    }
+    static Common::BootCounter logged;
+    if (logged.Next() < 4) {
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] camera motion for the {}x{} upscale: {} draws, jitter {},{}{}", size.width,
+                 size.height, evaluation->draws, evaluation->jitter[0], evaluation->jitter[1],
+                 evaluation->reset ? ", reset" : "");
+    }
+    if (impl.camera_motion.UnjitteredEvaluations() == 120) {
+        static Common::BootCounter unjittered_logged;
+        if (unjittered_logged.First()) {
+            LOG_WARNING(Render_Vulkan,
+                        "[nvn] camera motion: 120 upscales in a row without jitter; the scene depth "
+                        "{} was not cleared before its draws",
+                        evaluation->depth);
+        }
+    }
+    job.depth = {.texture = depth.get()};
+    job.jitter[0] = evaluation->jitter[0];
+    job.jitter[1] = evaluation->jitter[1];
+    job.motion_scale[0] = 1.0f / static_cast<f32>(size.width);
+    job.motion_scale[1] = 1.0f / static_cast<f32>(size.height);
+    job.reset = evaluation->reset;
+    job.viewport = CameraMotionViewport;
     return true;
 }
 

@@ -5,15 +5,20 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <utility>
 
 #include <boost/container/static_vector.hpp>
+#include <fmt/format.h>
 
 #include "common/cityhash.h"
+#include "common/logging.h"
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
@@ -411,9 +416,12 @@ VkGraphicsPipelineCreateInfo MakeLibraryPartCreateInfo(
     };
 }
 
+constexpr u64 SLOW_PART_NS = 2'000'000;
+
 struct GraphicsPipelineLibraryCache::Library {
     std::once_flag compiled;
     std::atomic_bool ready{false};
+    std::atomic_bool warming{false};
     vk::Pipeline pipeline;
     std::shared_ptr<const void> shaders;
 };
@@ -472,7 +480,7 @@ void CompileLibraryParts(Common::ThreadWorker& workers, std::span<const size_t> 
 bool GraphicsPipelineLibraryCache::PrepareParts(
     std::array<VkPipeline, 4>& handles, const VkGraphicsPipelineCreateInfo& ci,
     VkPipelineCache pipeline_cache, const std::shared_ptr<const void>& shaders,
-    bool cached_parts_only, Common::ThreadWorker* part_workers, bool* all_cached) {
+    bool cached_parts_only, Common::ThreadWorker* part_workers, bool* all_cached, bool warming) {
     if (all_cached) {
         *all_cached = false;
     }
@@ -530,11 +538,17 @@ bool GraphicsPipelineLibraryCache::PrepareParts(
         if (cached_parts_only || part_workers || all_cached) {
             handles[index] = FindLibrary(parts[index].key);
             if (handles[index] != VK_NULL_HANDLE) {
+                if (all_cached) {
+                    parts_ready[index].fetch_add(1, std::memory_order_relaxed);
+                }
                 continue;
             }
             if (cached_parts_only) {
                 return false;
             }
+        }
+        if (all_cached) {
+            parts_compiled[index].fetch_add(1, std::memory_order_relaxed);
         }
         missing.push_back(index);
     }
@@ -543,7 +557,7 @@ bool GraphicsPipelineLibraryCache::PrepareParts(
     }
     const auto compile = [&](size_t index) {
         handles[index] = GetLibrary(std::move(parts[index].key), parts[index].ci, pipeline_cache,
-                                    shaders);
+                                    shaders, warming);
     };
     if (part_workers && missing.size() > 1) {
         CompileLibraryParts(*part_workers, missing, compile);
@@ -555,11 +569,43 @@ bool GraphicsPipelineLibraryCache::PrepareParts(
     return true;
 }
 
+std::array<GraphicsPipelineLibraryCache::PartCounts, 4>
+GraphicsPipelineLibraryCache::LinkedParts() const {
+    std::array<PartCounts, 4> counts{};
+    for (size_t index = 0; index < counts.size(); ++index) {
+        counts[index] = {parts_ready[index].load(std::memory_order_relaxed),
+                         parts_compiled[index].load(std::memory_order_relaxed)};
+    }
+    return counts;
+}
+
+GraphicsPipelineLibraryCache::SharedWaits GraphicsPipelineLibraryCache::WaitsForWarmParts() const {
+    return warm_waits.Read();
+}
+
+GraphicsPipelineLibraryCache::SharedWaits GraphicsPipelineLibraryCache::SlowDrawParts() const {
+    return slow_draw_parts.Read();
+}
+
+void GraphicsPipelineLibraryCache::WaitCounter::Add(u64 ns) {
+    count.fetch_add(1, std::memory_order_relaxed);
+    total_ns.fetch_add(ns, std::memory_order_relaxed);
+    u64 longest = longest_ns.load(std::memory_order_relaxed);
+    while (longest < ns &&
+           !longest_ns.compare_exchange_weak(longest, ns, std::memory_order_relaxed)) {
+    }
+}
+
+GraphicsPipelineLibraryCache::SharedWaits GraphicsPipelineLibraryCache::WaitCounter::Read() const {
+    return {count.load(std::memory_order_relaxed), total_ns.load(std::memory_order_relaxed),
+            longest_ns.load(std::memory_order_relaxed)};
+}
+
 bool GraphicsPipelineLibraryCache::WarmParts(const VkGraphicsPipelineCreateInfo& ci,
                                              VkPipelineCache pipeline_cache,
                                              const std::shared_ptr<const void>& shaders) {
     std::array<VkPipeline, 4> handles{};
-    return PrepareParts(handles, ci, pipeline_cache, shaders, false, nullptr, nullptr);
+    return PrepareParts(handles, ci, pipeline_cache, shaders, false, nullptr, nullptr, true);
 }
 
 vk::Pipeline GraphicsPipelineLibraryCache::Link(const VkGraphicsPipelineCreateInfo& ci,
@@ -570,7 +616,7 @@ vk::Pipeline GraphicsPipelineLibraryCache::Link(const VkGraphicsPipelineCreateIn
                                                 bool* all_cached) {
     std::array<VkPipeline, 4> handles{};
     if (!PrepareParts(handles, ci, pipeline_cache, shaders, cached_parts_only, part_workers,
-                      all_cached)) {
+                      all_cached, false)) {
         return {};
     }
     const VkPipelineLibraryCreateInfoKHR libraries_info{
@@ -606,7 +652,7 @@ vk::Pipeline GraphicsPipelineLibraryCache::Link(const VkGraphicsPipelineCreateIn
 
 VkPipeline GraphicsPipelineLibraryCache::GetLibrary(
     Key key, const VkGraphicsPipelineCreateInfo& part_ci, VkPipelineCache pipeline_cache,
-    const std::shared_ptr<const void>& shaders) {
+    const std::shared_ptr<const void>& shaders, bool warming) {
     std::shared_ptr<Library> library;
     {
         std::scoped_lock lock{mutex};
@@ -616,13 +662,30 @@ VkPipeline GraphicsPipelineLibraryCache::GetLibrary(
         }
         library = it->second;
     }
+    if (library->ready.load(std::memory_order_acquire)) {
+        return *library->pipeline;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    bool built_here = false;
     std::call_once(library->compiled, [&] {
+        built_here = true;
+        library->warming.store(warming, std::memory_order_relaxed);
         library->pipeline = device.GetLogical().CreateGraphicsPipeline(part_ci, pipeline_cache);
         if (part_ci.layout != VK_NULL_HANDLE) {
             library->shaders = shaders;
         }
         library->ready.store(true, std::memory_order_release);
     });
+    if (!warming && (built_here || library->warming.load(std::memory_order_relaxed))) {
+        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count());
+        if (!built_here) {
+            warm_waits.Add(ns);
+        } else if (ns >= SLOW_PART_NS) {
+            slow_draw_parts.Add(ns);
+        }
+    }
     return *library->pipeline;
 }
 

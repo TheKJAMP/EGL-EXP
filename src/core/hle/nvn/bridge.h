@@ -104,6 +104,7 @@ public:
                        u32 svc);
 
     [[nodiscard]] static Bridge* ScalarCandidate(u32 svc);
+    [[nodiscard]] static Bridge* FastCandidate(u32 svc);
     [[nodiscard]] static bool CanRunScalar(Core::System& system, Core::ArmInterface& cpu,
                                            Kernel::KThread* thread, Kernel::KProcess* process,
                                            u32 core);
@@ -112,6 +113,16 @@ public:
     [[nodiscard]] bool TryDispatchScalar(const void* process, u32 svc, u64 pc,
                                          VideoCommon::Nvn::Recorder& recorder, u64& x0,
                                          const std::array<u64, 4>& values, u32 core = 0);
+    [[nodiscard]] bool TryHandleDirect(Core::System& system, const void* process, u32 svc,
+                                       Kernel::Svc::ThreadContext& ctx);
+    [[nodiscard]] bool TryDispatchDirect(Core::System& system, const void* process, u32 svc,
+                                         Kernel::Svc::ThreadContext& ctx, u32 core = 0);
+    [[nodiscard]] bool DirectCallsOn() const {
+        return direct_calls;
+    }
+    [[nodiscard]] bool ReturnPredictionOn() const {
+        return config.return_prediction;
+    }
 
     static void Shutdown();
 
@@ -224,6 +235,7 @@ private:
     struct Slot {
         std::atomic<u64> calls{0};
         std::atomic<bool> scalar_candidate{false};
+        std::atomic<bool> direct_candidate{false};
         std::array<u32, 4> code{};
         u32 span{1};
         std::atomic<u8> kind{static_cast<u8>(SlotKind::Free)};
@@ -273,10 +285,12 @@ private:
 
     Config config;
     const bool count_calls;
+    const bool direct_calls;
     std::span<const std::string_view> names;
     std::map<std::string, u32, std::less<>> name_ids;
     std::array<HleFn, MaxFunctions> hle_bodies{};
     std::array<ScalarFn, MaxFunctions> scalar_bodies{};
+    std::array<bool, MaxFunctions> direct_bodies{};
     std::map<u32, std::span<const u32>> guest_bodies;
     struct alignas(64) ScalarCore {
         Common::SlimSharedMutex mutex;
@@ -284,6 +298,8 @@ private:
     using ScalarLocks =
         std::array<std::unique_lock<Common::SlimSharedMutex>, Hardware::NUM_CPU_CORES>;
     [[nodiscard]] ScalarLocks LockScalarCores();
+    [[nodiscard]] const Slot* ReadyFastSlot(const void* process, u32 svc, u64 pc) const;
+    void MarkFastSlot(u32 slot, u32 function_id);
     std::array<ScalarCore, Hardware::NUM_CPU_CORES> scalar_cores;
     bool scalar_active{};
     bool binding_queues{};

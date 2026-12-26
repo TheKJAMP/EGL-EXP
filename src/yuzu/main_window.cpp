@@ -241,6 +241,10 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 #include "video_core/renderer_base.h"
 #include "video_core/shader_notify.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
+#ifdef EGLANTINE_STREAMLINE
+#include "video_core/vulkan_common/streamline.h"
+#include "yuzu/configuration/nvidia_dlss_panel.h"
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -436,6 +440,7 @@ constexpr size_t CopyBufferSize = 1_MiB;
 
 enum class CalloutFlag : uint32_t {
     DRDDeprecation = 0x2,
+    NvidiaDlssOffer = 0x4,
 };
 
 const int MainWindow::max_recent_files_item;
@@ -447,6 +452,41 @@ constexpr std::array<std::pair<u32, const char*>, 3> default_game_icon_sizes{
     std::make_pair(128, QT_TRANSLATE_NOOP("MainWindow", "Large (128x128)")),
     std::make_pair(256, QT_TRANSLATE_NOOP("MainWindow", "Full Size (256x256)")),
 };
+
+#ifdef EGLANTINE_STREAMLINE
+void OfferNvidiaDlss(QWidget* parent, bool rtx_card) {
+    constexpr u32 asked = static_cast<u32>(CalloutFlag::NvidiaDlssOffer);
+    if (!rtx_card || (UISettings::values.callout_flags.GetValue() & asked) != 0) {
+        return;
+    }
+    const auto ready = [] {
+        const Vulkan::Streamline::DlssFiles files = Vulkan::Streamline::FindDlssFiles();
+        return !files.interposer.empty() && (!files.model.empty() || !files.app_model.empty());
+    };
+    if (Settings::values.nvidia_dlss.GetValue(true) && ready()) {
+        return;
+    }
+    UISettings::values.callout_flags =
+        UISettings::values.callout_flags.GetValue() | asked;
+    const auto choice = QMessageBox::question(
+        parent, QCoreApplication::translate("MainWindow", "NVIDIA DLSS"),
+        QCoreApplication::translate(
+            "MainWindow",
+            "Your graphics card supports NVIDIA DLSS, which gives a sharper, steadier picture in "
+            "games that upscale. Use it?\n\nIf NVIDIA's files are missing, they are downloaded once "
+            "from NVIDIA. You can change this later in the Graphics settings."),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+    if (choice != QMessageBox::Yes) {
+        return;
+    }
+    if (!ready()) {
+        NvidiaDlssPanel{parent}.download();
+    }
+    if (ready()) {
+        Settings::values.nvidia_dlss.SetValue(true);
+    }
+}
+#endif
 
 QString GetTranslatedGameIconSize(size_t index) {
     return QCoreApplication::translate("MainWindow", default_game_icon_sizes[index].second);
@@ -3381,6 +3421,16 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         params.program_id > static_cast<u64>(Service::AM::AppletProgramId::MaxProgramId)) {
         StoreRecentFile(filename);
     }
+
+#ifdef EGLANTINE_STREAMLINE
+    if (allow_recommended_settings_prompt) {
+        const bool rtx = std::ranges::any_of(vk_device_records, [](const auto& record) {
+            return record.name.find("NVIDIA") != std::string::npos &&
+                   record.name.find("RTX") != std::string::npos;
+        });
+        OfferNvidiaDlss(this, rtx);
+    }
+#endif
 
     UpdateUISettings();
     game_list->SaveInterfaceLayout();

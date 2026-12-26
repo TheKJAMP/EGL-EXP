@@ -185,6 +185,22 @@ TEST_CASE("nvn sparse: row batching keeps incompatible binds separate", "[nvn][s
     CHECK(binds.size() == 2);
 }
 
+TEST_CASE("nvn sparse: page keys of aligned tiles spread over power-of-two buckets",
+          "[nvn][sparse]") {
+    constexpr size_t BUCKETS = 32768;
+    constexpr u64 TILES = 7168;
+    constexpr u64 SLOTS = 4;
+    std::vector<u32> load(BUCKETS);
+    for (u64 tile = 0; tile < TILES; ++tile) {
+        for (u64 slot = 0; slot < SLOTS; ++slot) {
+            const Nvn::SparseAliasKey key{0x32'0000'0000ULL + tile * Nvn::SPARSE_TILE_BYTES,
+                                     (slot << 32) | (u64{512} << 16) | 512};
+            ++load[Nvn::SparseAliasKeyHash{}(key) & (BUCKETS - 1)];
+        }
+    }
+    CHECK(*std::ranges::max_element(load) <= 16);
+}
+
 TEST_CASE("nvn sparse: a tile is 64 KiB of one block row of GOB columns", "[nvn][sparse]") {
     struct Case {
         s32 format;
@@ -413,6 +429,28 @@ TEST_CASE("nvn sparse: a remap marks the tiles of its range, not the storage", "
     CHECK(backing->MappedTiles() == 2);
 
     CHECK(backing->NextVerifyTile() == ~0u);
+}
+
+TEST_CASE("nvn sparse: a mapped tile without memory is reported", "[nvn][sparse]") {
+    using Backing = Nvn::SparseBacking;
+    constexpr u8 bound = Backing::Mapped | Backing::Bound;
+    constexpr u8 starved = Backing::Mapped | Backing::Dirty | Backing::Queued;
+    constexpr u8 retired = Backing::Bound | Backing::Queued;
+    const std::array<u8, 3> complete{bound, 0, retired};
+    const std::array<u8, 3> incomplete{bound, starved, 0};
+    CHECK(Backing::MappedTilesBound(complete));
+    CHECK_FALSE(Backing::MappedTilesBound(incomplete));
+}
+
+TEST_CASE("nvn sparse: a few lost tiles leave a map usable", "[nvn][sparse]") {
+    using Holdings = Nvn::SparseBacking::GpuHoldings;
+    CHECK_FALSE(Holdings{}.Usable());
+    CHECK_FALSE(Holdings{}.All());
+    CHECK(Holdings{.mapped = 208, .held = 208}.All());
+    CHECK(Holdings{.mapped = 208, .held = 200}.Usable());
+    CHECK_FALSE(Holdings{.mapped = 208, .held = 200}.All());
+    CHECK_FALSE(Holdings{.mapped = 208, .held = 181}.Usable());
+    CHECK_FALSE(Holdings{.mapped = 208, .held = 0}.Usable());
 }
 
 TEST_CASE("nvn sparse: CPU writes mark only the mapped tiles they touch", "[nvn][sparse]") {

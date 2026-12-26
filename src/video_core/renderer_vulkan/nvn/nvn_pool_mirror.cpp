@@ -53,6 +53,7 @@ void MirrorPages::Invalidate(u64 offset, u64 length) {
     if (!PageSpan(offset, length, first, last)) {
         return;
     }
+    may_have_invalid = true;
     for (u64 page = first; page <= last;) {
         const u64 bit = page % 64;
         const u64 count = (std::min)(64 - bit, last - page + 1);
@@ -64,6 +65,7 @@ void MirrorPages::Invalidate(u64 offset, u64 length) {
 
 void MirrorPages::InvalidateAll() {
     std::ranges::fill(valid, u64{0});
+    may_have_invalid = true;
 }
 
 bool MirrorPages::Set(u64 offset, u64 length) {
@@ -112,6 +114,7 @@ void MirrorPages::TakeInvalidWithin(MirrorPages& wanted, std::vector<std::pair<u
         }
         valid[word] |= invalid;
         if (consume) {
+            wanted.may_have_invalid = true;
             wanted.valid[word] &= ~invalid;
         }
         const u64 base = word * 64;
@@ -136,8 +139,11 @@ void MirrorPages::TakeInvalidWithin(MirrorPages& wanted, std::vector<std::pair<u
 void MirrorPages::TakeInvalid(u64 offset, u64 length, std::vector<std::pair<u64, u64>>& out) {
     u64 first = 0;
     u64 last = 0;
-    if (!PageSpan(offset, length, first, last)) {
+    if (!may_have_invalid || !PageSpan(offset, length, first, last)) {
         return;
+    }
+    if (first == 0 && last + 1 == pages) {
+        may_have_invalid = false;
     }
     u64 run_begin = 0;
     bool in_run = false;
@@ -182,6 +188,9 @@ void MirrorPages::TakeInvalid(u64 offset, u64 length, std::vector<std::pair<u64,
 }
 
 void Context::Impl::AttachStorageState(Pool& pool, PoolMirror& mirror) {
+    if (std::ranges::find(vram_storage_mirrored, &pool) == vram_storage_mirrored.end()) {
+        vram_storage_mirrored.push_back(&pool);
+    }
     mirror.storage = true;
     VC::GuestMemory* const memory = guest.load(std::memory_order_acquire);
     const Debug::Config& debug = Debug::Get();
@@ -525,6 +534,7 @@ void Context::Impl::ReleaseVramMirror(Pool& pool) {
         memory->Untrack(pool.vram_mirror->track_id);
     }
     std::erase(vram_mirrored, &pool);
+    std::erase(vram_storage_mirrored, &pool);
     if (auto* pending = std::exchange(pool.vram_mirror->prefetch_mask, nullptr)) {
         const auto group = std::ranges::find_if(vram_prefetch_mirrors, [&](const auto& candidate) {
             return &candidate->pending == pending;

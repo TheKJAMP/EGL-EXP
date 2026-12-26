@@ -854,15 +854,13 @@ bool Runtime::WaitUntil(Core::System* system, const std::function<bool()>& ready
             waiter_count.fetch_sub(1, std::memory_order_seq_cst);
         }
     }
-    if (Common::FrameStats::Enabled()) {
-        Common::FrameStats::AddStall(
-            std::strstr(where.function_name(), "AcquireTexture") != nullptr
-                ? Common::FrameStats::Cause::GuestAcquireWait
-                : Common::FrameStats::Cause::GuestSyncWait,
-            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                 std::chrono::steady_clock::now() - begin)
-                                 .count()));
-    }
+    Common::FrameStats::AddStall(
+        std::strstr(where.function_name(), "AcquireTexture") != nullptr
+            ? Common::FrameStats::Cause::GuestAcquireWait
+            : Common::FrameStats::Cause::GuestSyncWait,
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - begin)
+                             .count()));
     blocking_waits.fetch_add(1, std::memory_order_relaxed);
     blocking_wait_ns.fetch_add(
         static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(

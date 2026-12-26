@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -61,10 +64,30 @@ void DecodeBlocks(const HostFormat& host, const BlockInfo& block, std::span<cons
 
 void RunParallel(size_t count, const std::function<void(size_t)>& fn);
 
+class ParallelTask {
+public:
+    ParallelTask() = default;
+    ParallelTask(size_t count, std::function<void(size_t)> fn);
+    ParallelTask(ParallelTask&&) noexcept = default;
+    ParallelTask& operator=(ParallelTask&&) = delete;
+    ParallelTask(const ParallelTask&) = delete;
+    ParallelTask& operator=(const ParallelTask&) = delete;
+    ~ParallelTask();
+
+    void Wait();
+
+private:
+    std::shared_ptr<void> job;
+};
+
 void CopyUploadBytes(u8* destination, const u8* source, size_t size);
 
 [[nodiscard]] bool ReadUploadBytes(VC::GuestMemory& memory, u64 address, u8* destination,
                                    size_t size);
+
+[[nodiscard]] ParallelTask StartUploadRead(std::function<bool(u64, u8*, size_t)> read, u64 address,
+                                           u8* destination, size_t size,
+                                           std::shared_ptr<std::atomic<bool>> failed);
 
 [[nodiscard]] u64 HashGuestBytes(const u8* data, u64 size);
 [[nodiscard]] u64 HashGuestLevel(const Storage& s, const UploadPlan& plan, u32 level,

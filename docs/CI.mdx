@@ -63,7 +63,7 @@ The `sanitizers` workflow runs ASan + UBSan on pull requests and on pushes to `n
 
 :::note[Package requirements]
 
-Linux AppImages require glibc 2.39 or newer. Linux tarballs use system Qt. Windows packages include deployed runtime dependencies. macOS packages are ad-hoc signed, not notarized. Android APKs are signed with the debug key unless a release keystore is configured, so they install over previous builds but cannot be uploaded to the Play Store.
+Linux AppImages require glibc 2.39 or newer. The AppImage packager scans the frontend QML sources, including embedded title bar and settings resources, and checks that the Qt Quick Controls Basic module is present. Linux tarballs use system Qt. Windows packages include deployed runtime dependencies. macOS packages are ad-hoc signed, not notarized. Android APKs are signed with the debug key unless a release keystore is configured, so they install over previous builds but cannot be uploaded to the Play Store.
 
 :::
 

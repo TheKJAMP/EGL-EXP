@@ -53,6 +53,16 @@ VkImageAspectFlags AspectOf(const HostFormat& host) {
 
 class DecodePool {
 public:
+    struct Job {
+        const std::function<void(size_t)>* fn{};
+        size_t count{};
+        std::atomic<size_t> next{0};
+        std::mutex mutex;
+        std::condition_variable done_condition;
+        size_t finished{0};
+        std::function<void(size_t)> owned;
+    };
+
     DecodePool() {
         const unsigned hardware = std::thread::hardware_concurrency();
         const unsigned count = std::clamp(hardware / 4, 2u, 6u);
@@ -82,30 +92,38 @@ public:
         auto job = std::make_shared<Job>();
         job->fn = &fn;
         job->count = count;
-        const size_t helpers = (std::min)(count - 1, threads.size());
-        if (helpers > 0) {
-            {
-                std::scoped_lock lock{mutex};
-                for (size_t i = 0; i < helpers; ++i) {
-                    jobs.push_back(job);
-                }
-            }
-            condition.notify_all();
-        }
-        Work(*job);
-        std::unique_lock lock{job->mutex};
-        job->done_condition.wait(lock, [&] { return job->finished == job->count; });
+        Queue(job, (std::min)(count - 1, threads.size()));
+        Finish(*job);
+    }
+
+    std::shared_ptr<Job> Start(size_t count, std::function<void(size_t)> fn) {
+        auto job = std::make_shared<Job>();
+        job->owned = std::move(fn);
+        job->fn = &job->owned;
+        job->count = count;
+        Queue(job, (std::min)(count, threads.size()));
+        return job;
+    }
+
+    static void Finish(Job& job) {
+        Work(job);
+        std::unique_lock lock{job.mutex};
+        job.done_condition.wait(lock, [&] { return job.finished == job.count; });
     }
 
 private:
-    struct Job {
-        const std::function<void(size_t)>* fn{};
-        size_t count{};
-        std::atomic<size_t> next{0};
-        std::mutex mutex;
-        std::condition_variable done_condition;
-        size_t finished{0};
-    };
+    void Queue(const std::shared_ptr<Job>& job, size_t helpers) {
+        if (helpers == 0) {
+            return;
+        }
+        {
+            std::scoped_lock lock{mutex};
+            for (size_t i = 0; i < helpers; ++i) {
+                jobs.push_back(job);
+            }
+        }
+        condition.notify_all();
+    }
 
     static void Work(Job& job) {
         size_t completed = 0;
@@ -166,6 +184,23 @@ void RunParallel(size_t count, const std::function<void(size_t)>& fn) {
     GetDecodePool().Execute(count, fn);
 }
 
+ParallelTask::ParallelTask(size_t count, std::function<void(size_t)> fn) {
+    if (count != 0) {
+        job = GetDecodePool().Start(count, std::move(fn));
+    }
+}
+
+ParallelTask::~ParallelTask() {
+    Wait();
+}
+
+void ParallelTask::Wait() {
+    if (job) {
+        DecodePool::Finish(*static_cast<DecodePool::Job*>(job.get()));
+        job.reset();
+    }
+}
+
 namespace {
 template <typename F>
 void ForUploadSlices(size_t size, F&& copy) {
@@ -197,6 +232,21 @@ bool ReadUploadBytes(VC::GuestMemory& memory, u64 address, u8* destination, size
         }
     });
     return complete.load(std::memory_order_relaxed);
+}
+
+ParallelTask StartUploadRead(std::function<bool(u64, u8*, size_t)> read, u64 address,
+                             u8* destination, size_t size,
+                             std::shared_ptr<std::atomic<bool>> failed) {
+    static constexpr size_t SLICE = size_t{1} << 20;
+    const size_t count = (size + SLICE - 1) / SLICE;
+    return ParallelTask{count, [read = std::move(read), address, destination, size,
+                                failed = std::move(failed)](size_t i) {
+                            const size_t offset = i * SLICE;
+                            if (!read(address + offset, destination + offset,
+                                      (std::min)(SLICE, size - offset))) {
+                                failed->store(true, std::memory_order_relaxed);
+                            }
+                        }};
 }
 
 u64 HashGuestLevel(const Storage& s, const UploadPlan& plan, u32 level, const u8* data, u64 size) {
@@ -472,7 +522,10 @@ void FillStorageUpload(const Storage& s, const UploadPlan& plan, const u8* guest
             DumpDecodedLevel(s, plan, piece, destination);
         }
     };
-    const bool heavy = plan.decode != UploadPlan::Decode::None || plan.staging_size >= (u64{1} << 20);
+    constexpr u64 MinParallelDecode = u64{32} << 10;
+    const bool heavy = plan.staging_size >= (plan.decode != UploadPlan::Decode::None
+                                                 ? MinParallelDecode
+                                                 : u64{1} << 20);
     if (heavy && parallel) {
         RunParallel(plan.pieces.size(), fill);
     } else {

@@ -35,6 +35,7 @@ struct Request {
     f32 motion_scale[2]{1.0f, 1.0f};
     f32 pre_exposure{1.0f};
     bool dlaa{};
+    bool dynamic_resolution{};
     bool reset{};
     bool depth_inverted{};
     bool hdr_color{};

@@ -42,13 +42,17 @@ public:
     BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp);
     BlockOfCode(const BlockOfCode&) = delete;
 
-    void PreludeComplete();
+    void PreludeComplete(bool separate_far_code = false);
 
     void EnableWriting();
     void DisableWriting();
 
     void ClearCache();
     size_t SpaceRemaining() const;
+    size_t SpaceUsed() const;
+    [[nodiscard]] bool IsHalfFull() const;
+    void SwitchToFarCode();
+    void SwitchToNearCode();
     [[nodiscard]] bool EnsureMemoryCommitted(size_t codesize);
 
     HaltReason RunCode(void* jit_state, CodePtr code_ptr) const;
@@ -155,11 +159,18 @@ private:
     RunCodeFuncType step_code = nullptr;
     RunCodeCallbacks cb;
     CodePtr code_begin = nullptr;
+    size_t far_begin = 0;
+    size_t far_size = 0;
+    size_t near_size = 0;
+    bool in_far_code = false;
 #ifdef _WIN32
     size_t committed_size = 0;
+    size_t far_committed_size = 0;
+    bool Commit(size_t begin, size_t& committed, size_t needed, size_t limit);
 #endif
     bool prelude_complete = false;
 
+    void SetFramePointer();
     void GenRunCode(std::function<void(BlockOfCode&)> rcp);
 };
 

@@ -16,6 +16,8 @@ struct Config {
     bool census{};
     bool hle{};
     bool thread_dump{};
+    bool direct_calls{true};
+    bool return_prediction{true};
     std::string output_dir;
     unsigned report_interval_seconds{10};
 

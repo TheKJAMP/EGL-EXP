@@ -124,6 +124,22 @@ enum class ThreadPlacement : u32 {
 
 void SetCurrentThreadPriority(ThreadPriority new_priority);
 void SetCurrentThreadName(const char* name);
+
+class RaisableThread {
+public:
+    RaisableThread();
+    ~RaisableThread();
+    RaisableThread(const RaisableThread&) = delete;
+    RaisableThread& operator=(const RaisableThread&) = delete;
+
+    void Raise();
+    void Restore();
+
+private:
+    void* handle{};
+    int previous{};
+};
+
 void SetCurrentThreadToPerformanceCores();
 bool ReserveReplayCore(bool reserve);
 void SetCurrentThreadToReplayCore();

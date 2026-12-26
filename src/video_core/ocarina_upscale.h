@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <optional>
@@ -77,8 +78,13 @@ using Matrix = std::array<f64, 16>;
     return result;
 }
 
-[[nodiscard]] inline std::array<f32, 2> Jitter(u32 frame) {
-    const u32 index = frame % JitterPhases + 1;
+[[nodiscard]] inline u32 JitterPhaseCount(f32 upscale_ratio) {
+    const f32 ratio = std::clamp(upscale_ratio, 1.0f, 4.0f);
+    return (std::max)(JitterPhases, static_cast<u32>(std::ceil(8.0f * ratio * ratio)));
+}
+
+[[nodiscard]] inline std::array<f32, 2> Jitter(u32 frame, u32 phases = JitterPhases) {
+    const u32 index = frame % phases + 1;
     return {Halton(index, 2) - 0.5f, Halton(index, 3) - 0.5f};
 }
 

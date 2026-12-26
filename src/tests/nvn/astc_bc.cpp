@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <string>
 #include <memory>
@@ -30,6 +31,7 @@
 #include "video_core/texture_cache/types.h"
 #include "video_core/textures/astc.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/textures/workers.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_instance.h"
 #include "video_core/vulkan_common/vulkan_library.h"
@@ -65,6 +67,41 @@ TEST_CASE("NVN batched ASTC decode matches row workers across slices", "[nvn][as
         CHECK(decoded.front() != decoded[width * height * 4]);
         CHECK(decoded.back() == 0xff);
     }
+}
+
+TEST_CASE("NVN small ASTC decodes do not wait for the shared workers", "[nvn][astc]") {
+    std::promise<void> release;
+    const std::shared_future<void> released = release.get_future().share();
+    auto& workers = Tegra::Texture::GetThreadWorkers();
+    workers.QueueWork([released] { released.wait(); });
+    auto decode = std::async(std::launch::async, [] {
+        bool complete = true;
+        for (const u32 size : {33U, 48U, 57U, 64U}) {
+            for (const u32 block : {4U, 5U, 8U, 12U}) {
+                const u32 blocks_wide = (size + block - 1) / block;
+                std::vector<u8> blocks(blocks_wide * blocks_wide * 16, 0xff);
+                for (size_t i = 0; i < blocks.size(); i += 16) {
+                    blocks[i] = 0xfc;
+                    blocks[i + 1] = 0xfd;
+                    blocks[i + 9] = static_cast<u8>(i / 16);
+                }
+                std::vector<u8> expected(size * size * 4);
+                std::vector<u8> decoded(expected.size());
+                Tegra::Texture::ASTC::Decompress(blocks, size, size, 1, block, block, expected,
+                                                 false, false);
+                Tegra::Texture::ASTC::Decompress(blocks, size, size, 1, block, block, decoded,
+                                                 false, true);
+                complete &= decoded == expected && decoded.back() == 0xff;
+            }
+        }
+        return complete;
+    });
+    const bool independent =
+        decode.wait_for(std::chrono::seconds{10}) == std::future_status::ready;
+    release.set_value();
+    CHECK(independent);
+    CHECK(decode.get());
+    workers.WaitForRequests();
 }
 
 HostFormat AstcRgba8StandIn(PixelFormat pixel_format, bool srgb) {

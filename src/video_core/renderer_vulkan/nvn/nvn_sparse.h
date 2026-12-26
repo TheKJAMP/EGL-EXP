@@ -6,9 +6,13 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -27,7 +31,10 @@ struct SparseAliasKey {
 };
 struct SparseAliasKeyHash {
     size_t operator()(const SparseAliasKey& key) const noexcept {
-        return static_cast<size_t>(key.source * 0x9E3779B97F4A7C15ULL ^ key.shape);
+        u64 mixed = key.source * 0x9E3779B97F4A7C15ULL ^ key.shape;
+        mixed ^= mixed >> 32;
+        mixed *= 0xD6E8FEB86659FD93ULL;
+        return static_cast<size_t>(mixed ^ (mixed >> 32));
     }
 };
 
@@ -50,6 +57,17 @@ struct SparseGuestSnapshot {
     [[nodiscard]] bool TrackedWrite(const Pool& pool) const;
 };
 
+enum class GpuContentLoss : u8 {
+    None,
+    GuestWrite,
+    PoolGone,
+    Budget,
+    Superseded,
+    Stale,
+};
+
+[[nodiscard]] std::string_view GpuContentLossName(GpuContentLoss loss) noexcept;
+
 class SparsePagePool {
 public:
     static constexpr u32 NoPage = ~0u;
@@ -69,6 +87,14 @@ public:
     [[nodiscard]] bool HoldsKey(u32 page, const SparseAliasKey& key) const;
     void MarkSharedStale(u32 page);
     void ClearSharedStale(u32 page);
+    void NoteGpuWrite(u32 page);
+    void DropParked(u64 address, u64 size, GpuContentLoss cause = GpuContentLoss::GuestWrite);
+    [[nodiscard]] GpuContentLoss LastLoss(u64 source) const;
+    [[nodiscard]] bool HoldGpuContents(std::span<const u32> pages) const;
+    [[nodiscard]] u64 GpuContentLosses() const noexcept {
+        return gpu_content_losses_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] u64 ParkedBytes() const;
     [[nodiscard]] SparseGuestSnapshot& GuestSnapshot(u32 page) {
         return snapshots_[page];
     }
@@ -93,6 +119,14 @@ public:
         return budget_;
     }
     [[nodiscard]] bool HasRoom() const;
+    struct BlockAllocationTotals {
+        u64 count{};
+        u64 nanoseconds{};
+    };
+    [[nodiscard]] BlockAllocationTotals BlockAllocations() const {
+        std::scoped_lock lock{mutex_};
+        return block_allocations_;
+    }
 
 private:
     struct Block {
@@ -103,6 +137,8 @@ private:
     };
 
     u32 AllocateLocked(u32 memory_type_bits);
+    void ReleaseLocked(u32 page);
+    bool DropOneParkedLocked();
 
     const MemoryAllocator& allocator_;
     const u64 budget_;
@@ -113,11 +149,16 @@ private:
     std::vector<u32> refs_;
     std::vector<u64> epoch_;
     std::vector<u8> stale_;
+    std::vector<u8> gpu_written_;
+    std::multimap<u64, u32> parked_;
+    std::unordered_map<u64, GpuContentLoss> losses_;
+    std::atomic<u64> gpu_content_losses_{0};
     std::unordered_map<SparseAliasKey, u32, SparseAliasKeyHash> by_key_;
     std::unordered_map<u32, SparseAliasKey> key_of_;
     u64 shared_extra_refs_{0};
     u64 used_{0};
     u64 free_generation_{0};
+    BlockAllocationTotals block_allocations_;
     u32 empty_blocks_{0};
 };
 
@@ -174,6 +215,20 @@ public:
             });
     }
     void ContentChanged(u64 begin, u64 end);
+    void NoteGpuWrite(std::optional<u32> level);
+    struct GpuHoldings {
+        u32 mapped{};
+        u32 held{};
+
+        [[nodiscard]] bool All() const noexcept {
+            return mapped != 0 && held == mapped;
+        }
+        [[nodiscard]] bool Usable() const noexcept {
+            return mapped != 0 && mapped - held <= mapped / 8;
+        }
+    };
+    [[nodiscard]] GpuHoldings HeldGpuContents() const;
+    [[nodiscard]] static bool MappedTilesBound(std::span<const u8> flags);
     void MarkAllDirty();
 
     [[nodiscard]] bool HasWork() const {
@@ -244,6 +299,10 @@ private:
     }
     void SetTilePagesStale(u32 id, bool stale);
     bool TilePagesCurrent(Context::Impl& impl, const Storage& s, u32 id);
+    [[nodiscard]] std::span<const u32> PagesOfTile(u32 id) const {
+        const size_t slots = static_cast<size_t>(host_per_x_) * host_per_y_;
+        return std::span{tile_pages_}.subspan(id * slots, slots);
+    }
 
     SparseLayout layout_;
     UploadPlan tail_plan_;
@@ -274,6 +333,8 @@ private:
     bool starved_logged_{false};
     bool share_{false};
     u64 shape_{0};
+    u64 gpu_noted_levels_{0};
+    u64 gpu_noted_losses_{0};
     bool persistent_tails_{false};
     bool starved_only_{false};
     u64 starved_generation_{0};

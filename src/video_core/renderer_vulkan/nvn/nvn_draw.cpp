@@ -2226,6 +2226,9 @@ void DrawContext::ClearColor(const VC::ClearColorPayload& p) {
 }
 
 void DrawContext::ClearDepthStencil(const VC::ClearDepthStencilPayload& p) {
+    if (p.depth_mask && depth_target.texture) {
+        impl.camera_motion.NoteClear(depth_target.texture->serial);
+    }
     if (!host->HostBeginRenderCondition()) {
         return;
     }
@@ -2411,6 +2414,7 @@ void DrawContext::ResetPipelineCache(u64 generation) {
     last_kept = nullptr;
     compute_memo = {};
     last_compute_kept = nullptr;
+    impl.movie_network.Reset();
     shader_generation = generation;
 }
 
@@ -2473,9 +2477,7 @@ std::shared_ptr<GraphicsPipeline> DrawContext::ResolvePipeline(u32 mode, u32 ele
         input.stream_divisor.fill(0);
         input.vertex_types.fill(0);
     }
-    input.depth_mode = Debug::Get().depth_mode >= 0
-                           ? static_cast<u32>(Debug::Get().depth_mode)
-                           : impl.device_depth_mode.load(std::memory_order_relaxed);
+    input.depth_mode = DepthMode();
     if (lookahead) {
         input.window_origin = impl.device_window_origin.load(std::memory_order_relaxed);
     }
@@ -2619,9 +2621,13 @@ std::shared_ptr<GraphicsPipeline> DrawContext::ResolvePipeline(u32 mode, u32 ele
                           MaySkipUnbuiltDraw(StoresGlobalMemory(request),
                                              depth_target.texture != nullptr, element_count,
                                              ShadesEarlierDepth(request.state));
-    std::shared_ptr<GraphicsPipeline> result =
-        resources.Cache().GetGraphics(request, may_skip ? &awaiting_async : nullptr,
-                                      [this, mode](u64 key) { PrefetchUpcomingGraphics(mode, key); });
+    std::shared_ptr<GraphicsPipeline> result;
+    {
+        const Common::FrameStats::AlwaysOnStall lookup{Common::FrameStats::Cause::PipelineCompile};
+        result = resources.Cache().GetGraphics(
+            request, may_skip ? &awaiting_async : nullptr,
+            [this, mode](u64 key) { PrefetchUpcomingGraphics(mode, key); });
+    }
     if (!result) {
         return nullptr;
     }
@@ -2839,6 +2845,67 @@ void DrawContext::PrefetchUpcomingGraphics(u32 current_mode, u64 current_key,
     }
 }
 
+VkViewport DrawContext::HostViewport(u32 index) const {
+    const VC::DepthRange& depth = depth_ranges[index];
+    ViewportRect rect{0.0f, 0.0f, static_cast<float>(framebuffer_extent.width),
+                      static_cast<float>(framebuffer_extent.height)};
+    if (viewports_set & (1u << index)) {
+        const VC::ViewportRect& r = viewports[index];
+        rect = {r.x, r.y, (std::max)(r.width, 1.0f), (std::max)(r.height, 1.0f)};
+    }
+    const ViewportRect placed =
+        ToVulkanViewport(rect, fixed.window_origin == 0, Debug::Get().flip_viewport);
+    const VkViewport viewport{
+        .x = placed.x,
+        .y = placed.y,
+        .width = placed.width,
+        .height = placed.height,
+        .minDepth = depth.near_plane,
+        .maxDepth = depth.far_plane,
+    };
+    const Rescale::Factor factor = PassFactor();
+    return factor.Active() ? Rescale::ScaleViewport(factor, viewport) : viewport;
+}
+
+u32 DrawContext::DepthMode() const {
+    const s32 forced = Debug::Get().depth_mode;
+    return forced >= 0 ? static_cast<u32>(forced)
+                       : impl.device_depth_mode.load(std::memory_order_relaxed);
+}
+
+void DrawContext::NoteCameraMotion(u32 mode) {
+    std::array<f32, 2> jitter{};
+    const auto& uniforms = stages[STAGE_VERTEX].uniform;
+    if (impl.camera_motion.Armed() && mode != 0 && depth_target.texture && !uniforms.empty() &&
+        uniforms[0].size >= VideoCommon::OcarinaUpscale::CameraBytes &&
+        MakeDynamicFixedState(fixed).depth_test_enable) {
+        const VkViewport viewport = HostViewport(0);
+        const Texture& depth = *depth_target.texture;
+        const CameraMotion::Draw draw{
+            .depth = depth.serial,
+            .depth_size = {depth.desc.width, depth.desc.height},
+            .camera = uniforms[0].address,
+            .viewport = {viewport.x, viewport.y, viewport.width, viewport.height,
+                         viewport.minDepth, viewport.maxDepth},
+            .depth_minus_one = DepthMode() == 0,
+        };
+        jitter = impl.camera_motion.NoteDraw(draw, [&](u32 offset, std::array<f32, 16>& out) {
+            for (u32 i = 0; i < out.size(); ++i) {
+                const auto word = ReadUniformWord(STAGE_VERTEX, 0, offset + i * sizeof(f32));
+                if (!word) {
+                    return false;
+                }
+                out[i] = std::bit_cast<f32>(*word);
+            }
+            return true;
+        });
+    }
+    if (jitter != viewport_jitter) {
+        viewport_jitter = jitter;
+        dynamic_dirty |= DIRTY_VIEWPORT;
+    }
+}
+
 void DrawContext::ApplyDynamicState(const GraphicsPipeline& active) {
     vk::CommandBuffer cmd = host->HostCmd();
     const u32 count = active.viewport_count;
@@ -2851,30 +2918,12 @@ void DrawContext::ApplyDynamicState(const GraphicsPipeline& active) {
         dynamic_dirty |= DIRTY_VIEWPORT | DIRTY_SCISSOR;
         last_viewport_count = count;
     }
-    const float surface_height = static_cast<float>(framebuffer_extent.height);
-    const bool invert_y = Debug::Get().flip_viewport;
     if (dynamic_dirty & DIRTY_VIEWPORT) {
         std::array<VkViewport, MAX_VIEWPORTS> vp{};
         for (u32 i = 0; i < count; ++i) {
-            const VC::DepthRange& depth = depth_ranges[i];
-            ViewportRect rect{0.0f, 0.0f, static_cast<float>(framebuffer_extent.width),
-                              surface_height};
-            if (viewports_set & (1u << i)) {
-                const VC::ViewportRect& r = viewports[i];
-                rect = {r.x, r.y, (std::max)(r.width, 1.0f), (std::max)(r.height, 1.0f)};
-            }
-            const ViewportRect placed = ToVulkanViewport(rect, lower_left, invert_y);
-            vp[i] = {
-                .x = placed.x,
-                .y = placed.y,
-                .width = placed.width,
-                .height = placed.height,
-                .minDepth = depth.near_plane,
-                .maxDepth = depth.far_plane,
-            };
-            if (const Rescale::Factor factor = PassFactor(); factor.Active()) {
-                vp[i] = Rescale::ScaleViewport(factor, vp[i]);
-            }
+            vp[i] = HostViewport(i);
+            vp[i].x += viewport_jitter[0];
+            vp[i].y += viewport_jitter[1];
         }
         cmd.SetViewport(0, std::span{vp.data(), count});
     }
@@ -3167,10 +3216,13 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
         host->HostUnsupported("Draw", "the bindless texture table cannot be created");
         return false;
     }
-    if (!active->mesh && (vertex_layout_dirty || vertex_input_read != active->attributes_read)) {
+    if (!active->mesh && (vertex_layout_dirty || vertex_input_read != active->attributes_read ||
+                          vertex_input_types != active->input_types)) {
         vertex_issues.clear();
-        BuildVertexInput(impl.device, fixed, active->attributes_read, vertex_input, vertex_issues);
+        BuildVertexInput(impl.device, fixed, active->attributes_read, active->input_types,
+                         vertex_input, vertex_issues);
         vertex_input_read = active->attributes_read;
+        vertex_input_types = active->input_types;
         vertex_layout_dirty = false;
         vertex_input_set = false;
         if (active->dynamic_vertex_input) {
@@ -3519,6 +3571,7 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
         vertex_input_set = true;
     }
     if (rasterize) {
+        NoteCameraMotion(mode);
         ApplyDynamicState(*active);
     }
     if (cs_mode == CostSplit::Mode::NoRaster) [[unlikely]] {
@@ -3554,6 +3607,13 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
             ++end;
         }
         cmd.BindVertexBuffers(s, end - s, buffers.data(), offsets.data());
+    }
+    if (!active->mesh && vertex_input.feeds_missing) {
+        const VkBuffer missing = resources.MissingInputBuffer();
+        if (!elide || !bound_state.TakeStream(MISSING_INPUT_BINDING, missing, 0)) {
+            const VkDeviceSize offset = 0;
+            cmd.BindVertexBuffers(MISSING_INPUT_BINDING, 1, &missing, &offset);
+        }
     }
     vertex_dirty = false;
     if (cs_mode == CostSplit::Mode::NoBind) [[unlikely]] {

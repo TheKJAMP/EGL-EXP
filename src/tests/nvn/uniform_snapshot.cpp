@@ -19,6 +19,7 @@
 #include "video_core/nvn/record.h"
 #include "video_core/nvn/sink.h"
 #include "video_core/nvn/uniform_snapshot.h"
+#include "video_core/renderer_vulkan/nvn/nvn_uniform_snapshot.h"
 
 namespace {
 
@@ -534,4 +535,62 @@ TEST_CASE("nvn uniform snapshot: pages rewritten every few frames stay writable 
     const auto again = capture();
     REQUIRE(again != nullptr);
     CHECK(again->bytes[0] == 0xee);
+}
+
+TEST_CASE("nvn uniform snapshot: the write log stays bounded without snapshots", "[nvn]") {
+    constexpr u64 WRITES_PER_SUBMISSION = 64;
+    constexpr u64 IN_FLIGHT = 3;
+    constexpr u64 SUBMISSIONS = 2000;
+    Vulkan::Nvn::UniformSnapshotTracker tracker;
+    tracker.Arrive(1, 0);
+    tracker.Leave(1, 0);
+    size_t most = 0;
+    for (u64 seq = 2; seq < SUBMISSIONS; ++seq) {
+        tracker.NoteCompleted(seq > IN_FLIGHT ? seq - IN_FLIGHT : 0);
+        for (u64 i = 0; i < WRITES_PER_SUBMISSION; ++i) {
+            tracker.NoteWrite(UBO + i * 0x2000, UBO + i * 0x2000 + 0x100, seq);
+        }
+        most = (std::max)(most, tracker.TrackedWrites());
+    }
+    CHECK(most <= 4096);
+}
+
+TEST_CASE("nvn uniform snapshot: a waiting snapshot keeps the writes it may need", "[nvn]") {
+    constexpr u64 WRITES = 5000;
+    auto snapshot = std::make_shared<UniformSnapshot>();
+    snapshot->ranges.push_back({UBO, UBO + 0x100, 0});
+    snapshot->bytes.resize(0x100);
+    snapshot->completed_seq = 1;
+    Vulkan::Nvn::UniformSnapshotTracker tracker;
+    tracker.Arrive(2, 1);
+    tracker.Arrive(4, 1);
+    tracker.Leave(2, 1);
+    tracker.NoteWrite(UBO, UBO + 0x100, 3);
+    tracker.NoteCompleted(100);
+    for (u64 i = 0; i < WRITES; ++i) {
+        tracker.NoteWrite(FAR_UBO + i * 0x2000, FAR_UBO + i * 0x2000 + 0x100, 5);
+    }
+    Vulkan::Nvn::UniformSnapshotView view;
+    view.Reset(snapshot.get(), 4);
+    tracker.Activate(view);
+    CHECK(view.Find(UBO, 0x100) == Vulkan::Nvn::UniformSnapshotView::npos);
+    tracker.Deactivate(view);
+    tracker.Leave(4, 1);
+}
+
+TEST_CASE("nvn uniform snapshot: a page forgotten after a GPU write is noted again", "[nvn]") {
+    auto& shared = SharedUniformSnapshot();
+    const UniformSnapshotMode mode = shared.Mode();
+    shared.Reset(UniformSnapshotMode::Strict);
+    Vulkan::Nvn::UniformSnapshotTracker tracker;
+    tracker.Arrive(1, 0);
+    tracker.NoteWrite(UBO, UBO + 0x10, 1);
+    tracker.NoteWrite(UBO + 0x20, UBO + 0x30, 1);
+    CHECK(shared.Runs() == 1);
+    shared.Forget(UBO, UBO + 0x1000);
+    CHECK(shared.Runs() == 0);
+    tracker.NoteWrite(UBO + 0x20, UBO + 0x30, 2);
+    CHECK(shared.Runs() == 1);
+    tracker.Leave(1, 0);
+    shared.Reset(mode);
 }

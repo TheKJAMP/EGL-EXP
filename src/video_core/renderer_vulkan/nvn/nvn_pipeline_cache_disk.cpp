@@ -15,6 +15,7 @@
 #include "common/scope_exit.h"
 #include "video_core/load_progress.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_impl.h"
+#include "video_core/renderer_vulkan/nvn/nvn_recipe_schedule.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
 
 namespace Vulkan::Nvn {
@@ -689,16 +690,29 @@ void PipelineCache::Impl::BuildObserved(const Key& key,
     }
 }
 
+void PipelineCache::Impl::NoteLoadedPrograms(std::span<const StageProgram> stages) {
+    if (loader_done.load(std::memory_order_relaxed) || !options.read_portable_discovery) {
+        return;
+    }
+    std::scoped_lock lock{gpl_mutex};
+    for (const StageProgram& stage : stages) {
+        if (stage.hash != 0) {
+            loaded_programs.push_back(stage.hash);
+        }
+    }
+    loaded_recipes_done = false;
+}
+
 void PipelineCache::Impl::PrepareObservedInputs(std::span<Discovery::Inputs> observations,
                                                 std::stop_token stop) {
     const auto burst_end = std::chrono::steady_clock::now() + std::chrono::seconds{8};
-    const auto enqueue = [&](Discovery::Inputs& observation, const auto& key, const auto& live,
-                             auto& pending) {
+    const auto enqueue = [&](Discovery::Inputs& observation, bool loaded, const auto& key,
+                             const auto& live, auto& pending) {
         using Variants = typename std::remove_reference_t<decltype(live)>::mapped_type;
         Variants variants;
         {
             std::unique_lock lock{pipeline_mutex};
-            const size_t limit = std::chrono::steady_clock::now() < burst_end ? 8 : 2;
+            const size_t limit = std::chrono::steady_clock::now() < burst_end ? 8 : loaded ? 4 : 2;
             portable_cv.wait(lock, stop, [&] {
                 return portable_pending < limit &&
                        (portable_pending == 0 || !pending.contains(key));
@@ -730,17 +744,39 @@ void PipelineCache::Impl::PrepareObservedInputs(std::span<Discovery::Inputs> obs
         };
         QueueSavedRecipe(pending, key, std::move(saved), true);
     };
-    size_t first = 0;
-    size_t last = observations.size();
-    bool earlier = true;
-    while (first < last && !stop.stop_requested() && DiskEnabled()) {
+    std::vector<RecipeSchedule::Hashes> recipes(observations.size());
+    for (size_t index = 0; index < recipes.size(); ++index) {
+        std::ranges::transform(observations[index].programs, recipes[index].begin(),
+                               &Discovery::Program::hash);
+    }
+    RecipeSchedule schedule{std::move(recipes)};
+    size_t for_loaded = 0;
+    u64 batch = 0;
+    auto last_load = std::chrono::steady_clock::now();
+    while (!stop.stop_requested() && DiskEnabled()) {
         if (live_recipe_compiles.load(std::memory_order_acquire) != 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds{8});
             continue;
         }
-        const bool use_earlier = first < 32 || earlier;
-        auto& observation = observations[use_earlier ? first++ : --last];
-        earlier = !earlier;
+        {
+            std::scoped_lock lock{gpl_mutex};
+            if (!loaded_programs.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                batch += now - last_load > std::chrono::seconds{1};
+                last_load = now;
+            }
+            for (const u64 hash : loaded_programs) {
+                schedule.OnProgramLoaded(hash, batch);
+            }
+            loaded_programs.clear();
+            loaded_recipes_done = schedule.LoadedDone();
+        }
+        const auto pick = schedule.Next();
+        if (!pick) {
+            break;
+        }
+        for_loaded += pick->loaded;
+        auto& observation = observations[pick->index];
         if (const u64 hash = observation.programs[STAGE_COMPUTE].hash; hash != 0) {
             ComputeKey key;
             key.hash = hash;
@@ -748,7 +784,7 @@ void PipelineCache::Impl::PrepareObservedInputs(std::span<Discovery::Inputs> obs
                                     (observation.compute_shared_memory_size ? ENV_SHARED_MEMORY : 0u);
             key.local_memory_size = observation.compute_local_memory_size.value_or(0);
             key.shared_memory_size = observation.compute_shared_memory_size.value_or(0);
-            enqueue(observation, key, compute, pending_compute);
+            enqueue(observation, pick->loaded, key, compute, pending_compute);
         } else if (const auto pass = ResolvePass(device, observation.targets)) {
             GraphicsRequest request;
             GraphicsKey key;
@@ -766,10 +802,14 @@ void PipelineCache::Impl::PrepareObservedInputs(std::span<Discovery::Inputs> obs
             key.state = request.state;
             key.Finalize();
             ObserveProgram(request);
-            enqueue(observation, key, graphics, pending_graphics);
+            enqueue(observation, pick->loaded, key, graphics, pending_graphics);
         }
     }
     workers->WaitForRequests(stop);
+    LOG_INFO(Render_Vulkan,
+             "[nvn] recorded pipelines: {} prepared, {} of them early because the game had loaded "
+             "their programs",
+             observations.size(), for_loaded);
 }
 
 void PipelineCache::Impl::RunLoader(std::stop_token stop) {

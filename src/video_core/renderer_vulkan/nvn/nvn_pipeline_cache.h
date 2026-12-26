@@ -89,11 +89,15 @@ struct GraphicsFixedState {
 static_assert(sizeof(GraphicsFixedState) % 8 == 0);
 static_assert(std::is_trivially_copyable_v<GraphicsFixedState>);
 
+inline constexpr u32 MISSING_INPUT_BINDING = MAX_VERTEX_STREAMS;
+inline constexpr std::array<u32, 4> MISSING_INPUT_VALUE{0, 0, 0, 0x3F800000};
+
 struct VertexInput {
     u32 binding_count{};
     u32 attribute_count{};
     u32 used_streams{};
-    std::array<VkVertexInputBindingDescription2EXT, MAX_VERTEX_STREAMS> bindings;
+    bool feeds_missing{};
+    std::array<VkVertexInputBindingDescription2EXT, MAX_VERTEX_STREAMS + 1> bindings;
     std::array<VkVertexInputAttributeDescription2EXT, MAX_VERTEX_ATTRIBUTES> attributes;
 };
 
@@ -215,10 +219,10 @@ struct TextureQuery {
     u32 stage{};
     VC::NvnHandleRecord record;
     TextureInfo info;
+    u8 reads{VC::TextureRead::All};
 
     [[nodiscard]] bool Matches(const TextureInfo& current) const {
-        return info.type == current.type && info.format == current.format &&
-               info.is_integer == current.is_integer;
+        return VC::VisibleTextureInfo(info, reads) == VC::VisibleTextureInfo(current, reads);
     }
 
     [[nodiscard]] bool IsCombined() const {
@@ -286,6 +290,7 @@ struct GraphicsPipeline : PipelineBase {
     VkRenderPass render_pass{VK_NULL_HANDLE};
     u32 viewport_count{1};
     u32 attributes_read{};
+    u64 input_types{};
     u32 color_outputs_written{};
     bool dynamic_vertex_input{};
     bool mesh{};
@@ -332,6 +337,7 @@ struct PipelineCacheOptions {
     u64 title_id{};
     bool preload{true};
     bool allow_dynamic_vertex_input{true};
+    bool feed_missing_inputs{true};
     bool async_compile{false};
     bool prefetch_graphics{false};
     bool graphics_pipeline_library{false};
@@ -367,6 +373,7 @@ struct PipelineCacheStats {
     u64 gpl_whole{};
     u64 gpl_optimized{};
     u64 gpl_shader_sets_warmed{};
+    u64 compute_programs_warmed{};
     u64 programs_prepared{};
     u64 graphics_pipelines{};
     u64 compute_pipelines{};
@@ -390,12 +397,14 @@ public:
                 const std::function<void(u64)>& look_ahead = {});
     [[nodiscard]] bool CanPrefetch() const;
     void PrefetchGraphics(const GraphicsRequest& request, u64 current_key);
-    void PrefetchCompute(const ComputeRequest& request, u64 skip_hash);
+    bool PrefetchCompute(const ComputeRequest& request, u64 skip_hash, bool movie = false);
     [[nodiscard]] std::shared_ptr<ComputePipeline> GetCompute(
         const ComputeRequest& request, bool* not_ready = nullptr,
         const std::function<void(u64)>& look_ahead = {});
     void LogComputeFallback(const ComputeRequest& request, std::string_view reason);
 
+    void PrepareCompute(const StageProgram& program, const std::shared_ptr<const void>& owner,
+                        bool first = false);
     void PrepareProgram(const std::array<StageProgram, STAGE_COUNT>& stages,
                         std::shared_ptr<const void> owner);
     void OnPresent();

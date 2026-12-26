@@ -155,6 +155,7 @@ struct ContextStats {
     u64 alias_unsupported{};
     u64 alias_events{};
     u64 storages_created{};
+    u64 storages_recycled{};
     u64 storages_reused{};
     u64 storages_evicted{};
     u64 storages_superseded_evicted{};
@@ -198,6 +199,7 @@ struct ContextStats {
     u64 indirect_counted_draws{};
     u64 indirect_unsupported{};
     u64 mesh_task_draws{};
+    u64 draw_records{};
     u64 raw_global_draws{};
     u64 raw_global_pools_skipped{};
     u64 raw_global_ranges_dropped{};
@@ -217,6 +219,13 @@ struct ContextStats {
     u64 render_conditions_cpu{};
     u64 render_conditions_false{};
     u64 render_conditions_unresolved{};
+    u64 render_condition_batches{};
+    u64 render_conditions_unused{};
+    u64 render_conditions_cleared_raw{};
+    u64 render_conditions_cleared_boundary{};
+    u64 counter_slot_waits{};
+    u64 counter_slot_wait_ns{};
+    u64 counter_timestamp_reads{};
     u64 render_ops_gated{};
     u64 render_ops_skipped{};
     u64 counter_reports_timestamp{};

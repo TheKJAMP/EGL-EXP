@@ -59,6 +59,7 @@ struct SmartBc {
     bool bc1{};
     bool bc45{};
     bool refine{};
+    bool bc7{};
 };
 
 [[nodiscard]] SmartBc ParseSmartBc(AstcStandin standin, bool setting, const char* smart,

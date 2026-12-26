@@ -15,6 +15,14 @@
 
 namespace Vulkan::Nvn {
 
+inline void AppendBufferInfo(std::vector<VkDescriptorBufferInfo>& infos, VkBuffer buffer,
+                             VkDeviceSize offset, VkDeviceSize range) {
+    VkDescriptorBufferInfo& info = infos.emplace_back();
+    info.buffer = buffer;
+    info.offset = offset;
+    info.range = range;
+}
+
 struct DrawPlan {
     struct ImageUse {
         Storage* storage;
@@ -149,6 +157,17 @@ struct DrawPlan {
         images_resolved = false;
         rescale_words.Clear();
     }
+    void BindImage(u32 index, u32 use_index, Texture* texture, const ViewKey& key,
+                   VkImageViewType dummy_type, bool is_image, bool scratch) {
+        ImageBinding& binding = bindings.emplace_back();
+        binding.index = index;
+        binding.use_index = use_index;
+        binding.texture = texture;
+        binding.key = key;
+        binding.dummy_type = dummy_type;
+        binding.is_image = is_image;
+        binding.scratch = scratch;
+    }
     u32 UseImage(const std::shared_ptr<Storage>& storage, VkImageLayout layout,
                   bool sample_only = false, bool write = false, bool write_only_image = false,
                   bool is_storage_img = false, VkFormat view_fmt = VK_FORMAT_UNDEFINED,
@@ -188,18 +207,17 @@ struct DrawPlan {
         } else {
             retained.push_back(storage);
         }
-        images.push_back({
-            .storage = storage.get(),
-            .next_image = head,
-            .layout = layout,
-            .sample_only = sample_only,
-            .write = write,
-            .write_only = write_only_image,
-            .is_storage_image = is_storage_img,
-            .view_format = view_fmt,
-            .layout_only = layout_only,
-            .from_bindless_prime = from_bindless_prime,
-        });
+        ImageUse& use = images.emplace_back();
+        use.storage = storage.get();
+        use.next_image = head;
+        use.layout = layout;
+        use.sample_only = sample_only;
+        use.write = write;
+        use.write_only = write_only_image;
+        use.is_storage_image = is_storage_img;
+        use.view_format = view_fmt;
+        use.layout_only = layout_only;
+        use.from_bindless_prime = from_bindless_prime;
         head = static_cast<u32>(images.size());
         return head - 1;
     }
@@ -215,8 +233,15 @@ struct DrawPlan {
                 write_end = ranges.size() + 1;
             }
             mirror_ranges |= !direct_imported && pool->backing == Pool::Backing::Mirror;
-            ranges.push_back({pool, offset, size, info_index, write, shadowable, false,
-                              creates_mirror, direct_imported});
+            RangeUse& use = ranges.emplace_back();
+            use.pool = pool;
+            use.offset = offset;
+            use.size = size;
+            use.info_index = info_index;
+            use.write = write;
+            use.shadowable = shadowable;
+            use.creates_mirror = creates_mirror;
+            use.direct_imported = direct_imported;
         }
     }
 };

@@ -79,7 +79,8 @@ void MakeKeyState(GraphicsFixedState& state, VertexInputMode mode,
                                                         u32 location);
 
 void BuildVertexInput(const Device& device, const GraphicsFixedState& layout,
-                      u32 attributes_read, VertexInput& out, std::vector<std::string>& issues);
+                      u32 attributes_read, u64 input_types, VertexInput& out,
+                      std::vector<std::string>& issues);
 
 [[nodiscard]] Shader::InputTopology ToInputTopology(u32 nvn_topology);
 [[nodiscard]] std::optional<Shader::CompareFunction> ToAlphaTestFunction(u32 nvn_alpha_func);
@@ -99,6 +100,31 @@ struct TranslationState {
 };
 static_assert(sizeof(TranslationState) == 64, "TranslationState must have no padding");
 static_assert(std::is_trivially_copyable_v<TranslationState>);
+
+[[nodiscard]] constexpr u64 PackInputType(u32 location, Shader::AttributeType type) noexcept {
+    const u64 value = static_cast<u64>(type) + 1;
+    return value <= 3 ? value << (location * 2) : 0;
+}
+
+[[nodiscard]] constexpr std::optional<Shader::AttributeType> FeedableInputType(
+    u64 input_types, u32 location) noexcept {
+    const u64 value = (input_types >> (location * 2)) & 3;
+    return value != 0 ? std::optional{static_cast<Shader::AttributeType>(value - 1)}
+                      : std::nullopt;
+}
+
+void FeedMissingInputs(std::array<u8, MAX_VERTEX_ATTRIBUTES>& types, u64 input_types) noexcept;
+
+struct TranslationReads {
+    u64 input_types{};
+    u32 vertex_types{~0U};
+    u32 color_outputs{~0U};
+    bool topology{true};
+    bool point_size{true};
+};
+
+[[nodiscard]] TranslationState VisibleState(const TranslationState& state,
+                                            const TranslationReads& reads) noexcept;
 
 [[nodiscard]] TranslationState MakeTranslationState(const GraphicsFixedState& key_state,
                                                     const RenderPassKey& targets,
