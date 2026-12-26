@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "video_core/host_shaders/camera_motion_vectors_comp_spv.h"
 #include "video_core/renderer_vulkan/nvn/nvn_camera_motion.h"
